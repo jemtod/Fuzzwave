@@ -1,0 +1,588 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
+
+use crate::types::{
+    CreateJobRequest, ErrorResponse, Finding, Job, JobProgress, JobStatus, LiveEvent,
+    ProgressUpdate,
+};
+use crate::{fuzzer::payloads, types::PayloadCategory};
+
+const DEFAULT_CONCURRENCY: u16 = 5;
+const MAX_CONCURRENCY: u16 = 50;
+const MAX_PARAMETERS: usize = 100;
+const MAX_TOTAL_REQUESTS: usize = 500;
+
+#[derive(Clone, Default)]
+pub struct AppState {
+    jobs: Arc<RwLock<HashMap<Uuid, JobRecord>>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_job_snapshot(&self, id: Uuid) -> Option<Job> {
+        self.jobs
+            .read()
+            .await
+            .get(&id)
+            .map(|record| record.job.clone())
+    }
+
+    pub async fn mark_running(&self, id: Uuid) -> bool {
+        let mut jobs = self.jobs.write().await;
+        let Some(record) = jobs.get_mut(&id) else {
+            return false;
+        };
+        record.job.status = JobStatus::Running;
+        true
+    }
+}
+
+struct JobRecord {
+    job: Job,
+    findings: Vec<Finding>,
+    events: broadcast::Sender<LiveEvent>,
+}
+
+impl AppState {
+    pub async fn subscribe(&self, id: Uuid) -> Option<broadcast::Receiver<LiveEvent>> {
+        let jobs = self.jobs.read().await;
+        jobs.get(&id).map(|record| record.events.subscribe())
+    }
+
+    #[allow(dead_code)]
+    pub async fn publish_progress(&self, id: Uuid, update: ProgressUpdate) -> bool {
+        let sender = {
+            let mut jobs = self.jobs.write().await;
+            let Some(record) = jobs.get_mut(&id) else {
+                return false;
+            };
+            record.job.progress.sent = update.sent;
+            record.job.progress.total_payloads = update.total;
+            record.events.clone()
+        };
+        sender.send(LiveEvent::ProgressUpdate(update)).is_ok()
+    }
+
+    #[allow(dead_code)]
+    pub async fn publish_finding(&self, id: Uuid, finding: Finding) -> bool {
+        let sender = {
+            let mut jobs = self.jobs.write().await;
+            let Some(record) = jobs.get_mut(&id) else {
+                return false;
+            };
+            record.findings.push(finding.clone());
+            record.job.progress.findings_count = record.findings.len() as u64;
+            record.events.clone()
+        };
+        sender.send(LiveEvent::FindingDetected(finding)).is_ok()
+    }
+
+    #[allow(dead_code)]
+    pub async fn publish_completed(&self, id: Uuid) -> bool {
+        let sender = {
+            let mut jobs = self.jobs.write().await;
+            let Some(record) = jobs.get_mut(&id) else {
+                return false;
+            };
+            record.job.status = JobStatus::Completed;
+            record.events.clone()
+        };
+        sender.send(LiveEvent::JobCompleted).is_ok()
+    }
+
+    pub async fn publish_failed(&self, id: Uuid) -> bool {
+        let sender = {
+            let mut jobs = self.jobs.write().await;
+            let Some(record) = jobs.get_mut(&id) else {
+                return false;
+            };
+            record.job.status = JobStatus::Failed;
+            record.events.clone()
+        };
+        sender.send(LiveEvent::JobCompleted).is_ok()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/jobs", post(create_job))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/findings", get(get_findings))
+        .route("/jobs/{id}/live", get(crate::api::ws::live))
+        .with_state(state)
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    Json(request): Json<CreateJobRequest>,
+) -> impl IntoResponse {
+    if !request.authorization_confirmed {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "authorization_confirmed harus bernilai true sebelum job dapat dibuat",
+        );
+    }
+
+    if let Err(message) = validate_create_job_request(&request) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
+    let id = Uuid::new_v4();
+    let (events, _) = broadcast::channel(128);
+    let job = Job {
+        id,
+        target_url: request.target_url,
+        parameters: request.parameters,
+        payload_categories: request.payload_categories,
+        concurrency: normalized_concurrency(request.concurrency),
+        status: JobStatus::Pending,
+        progress: JobProgress {
+            total_payloads: 0,
+            sent: 0,
+            findings_count: 0,
+        },
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    let response_job = job.clone();
+    state.jobs.write().await.insert(
+        id,
+        JobRecord {
+            job,
+            findings: Vec::new(),
+            events,
+        },
+    );
+
+    let runner_state = state.clone();
+    tokio::spawn(async move {
+        crate::fuzzer::worker::run_job(runner_state, id).await;
+    });
+
+    (StatusCode::CREATED, Json(response_job)).into_response()
+}
+
+async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let jobs = state.jobs.read().await;
+    match jobs.get(&id) {
+        Some(record) => (StatusCode::OK, Json(record.job.clone())).into_response(),
+        None => error_response(StatusCode::NOT_FOUND, "job tidak ditemukan"),
+    }
+}
+
+async fn get_findings(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
+    let jobs = state.jobs.read().await;
+    match jobs.get(&id) {
+        Some(record) => (StatusCode::OK, Json(record.findings.clone())).into_response(),
+        None => error_response(StatusCode::NOT_FOUND, "job tidak ditemukan"),
+    }
+}
+
+fn validate_create_job_request(request: &CreateJobRequest) -> Result<(), &'static str> {
+    let target_url = reqwest::Url::parse(&request.target_url)
+        .map_err(|_| "target_url harus berupa URL yang valid")?;
+    if !matches!(target_url.scheme(), "http" | "https") {
+        return Err("target_url hanya boleh menggunakan skema http atau https");
+    }
+    if target_url.host_str().is_none() {
+        return Err("target_url harus memiliki host");
+    }
+    if request.parameters.is_empty() {
+        return Err("parameters tidak boleh kosong");
+    }
+    if request.parameters.len() > MAX_PARAMETERS {
+        return Err("jumlah parameters melewati batas maksimum");
+    }
+    if request
+        .parameters
+        .iter()
+        .any(|parameter| parameter.trim().is_empty())
+    {
+        return Err("nama parameter tidak boleh kosong");
+    }
+    if request.payload_categories.is_empty() {
+        return Err("payload_categories tidak boleh kosong");
+    }
+    let unique_categories: HashSet<PayloadCategory> =
+        request.payload_categories.iter().copied().collect();
+    if unique_categories.len() != request.payload_categories.len() {
+        return Err("payload_categories tidak boleh duplikat");
+    }
+    if request.concurrency > MAX_CONCURRENCY {
+        return Err("concurrency melewati batas maksimum 50");
+    }
+    let total_requests = request
+        .parameters
+        .len()
+        .saturating_mul(payloads::count_for(&request.payload_categories));
+    if total_requests > MAX_TOTAL_REQUESTS {
+        return Err("total request job melewati batas maksimum 500");
+    }
+    Ok(())
+}
+
+fn normalized_concurrency(concurrency: u16) -> u16 {
+    if concurrency == 0 {
+        DEFAULT_CONCURRENCY
+    } else {
+        concurrency
+    }
+}
+
+fn error_response(status: StatusCode, message: &'static str) -> axum::response::Response {
+    (
+        status,
+        Json(ErrorResponse {
+            error: message.to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::to_bytes, body::Body, http::Request};
+    use chrono::Utc;
+    use futures_util::StreamExt;
+    use serde_json::{json, Value};
+    use tokio::{net::TcpListener, sync::broadcast};
+    use tokio_tungstenite::tungstenite::Message;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::types::{Finding, PayloadCategory, ProgressUpdate, Severity};
+
+    fn valid_request(authorization_confirmed: bool) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/jobs")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "target_url": "http://127.0.0.1:3000/echo",
+                    "parameters": ["q"],
+                    "payload_categories": ["xss"],
+                    "concurrency": 0,
+                    "authorization_confirmed": authorization_confirmed
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    async fn response_json(response: axum::response::Response) -> Value {
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn seed_job(state: &AppState) -> Uuid {
+        let id = Uuid::new_v4();
+        let (events, _) = broadcast::channel(128);
+        state.jobs.write().await.insert(
+            id,
+            JobRecord {
+                job: Job {
+                    id,
+                    target_url: "http://127.0.0.1:3000/echo".to_owned(),
+                    parameters: vec!["q".to_owned()],
+                    payload_categories: vec![PayloadCategory::Xss],
+                    concurrency: DEFAULT_CONCURRENCY,
+                    status: JobStatus::Pending,
+                    progress: JobProgress {
+                        total_payloads: 0,
+                        sent: 0,
+                        findings_count: 0,
+                    },
+                    created_at: Utc::now().to_rfc3339(),
+                },
+                findings: Vec::new(),
+                events,
+            },
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn rejects_job_without_authorization_confirmation() {
+        let app = router(AppState::new());
+
+        let response = app.oneshot(valid_request(false)).await.unwrap();
+        let status = response.status();
+        let body = response_json(response).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("authorization_confirmed"));
+    }
+
+    #[tokio::test]
+    async fn creates_job_and_reads_job_and_findings() {
+        let app = router(AppState::new());
+
+        let response = app.clone().oneshot(valid_request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let job: Job = serde_json::from_value(response_json(response).await).unwrap();
+        assert_eq!(job.status, JobStatus::Pending);
+        assert_eq!(job.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(job.payload_categories, vec![PayloadCategory::Xss]);
+
+        let job_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/jobs/{}", job.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(job_response.status(), StatusCode::OK);
+
+        let findings_response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/jobs/{}/findings", job.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(findings_response.status(), StatusCode::OK);
+        assert_eq!(response_json(findings_response).await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_target_url() {
+        let app = router(AppState::new());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/jobs")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "target_url": "file:///etc/passwd",
+                    "parameters": ["q"],
+                    "payload_categories": ["path_traversal"],
+                    "concurrency": 5,
+                    "authorization_confirmed": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn validates_duplicate_categories_and_request_budget() {
+        let mut request = CreateJobRequest {
+            target_url: "http://127.0.0.1/echo".to_owned(),
+            parameters: vec!["q".to_owned(); 100],
+            payload_categories: vec![PayloadCategory::Xss, PayloadCategory::Xss],
+            concurrency: 5,
+            authorization_confirmed: true,
+        };
+        assert_eq!(
+            validate_create_job_request(&request),
+            Err("payload_categories tidak boleh duplikat")
+        );
+        request.payload_categories = vec![
+            PayloadCategory::Xss,
+            PayloadCategory::Sqli,
+            PayloadCategory::Ssti,
+        ];
+        assert_eq!(
+            validate_create_job_request(&request),
+            Err("total request job melewati batas maksimum 500")
+        );
+        request.parameters.truncate(83);
+        assert!(validate_create_job_request(&request).is_ok());
+    }
+
+    #[tokio::test]
+    async fn worker_publishes_results_before_last_request_starts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = calls.clone();
+        let target = Router::new().route(
+            "/echo",
+            get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    let calls = handler_calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        query.get("q").cloned().unwrap_or_default()
+                    }
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+        let state = AppState::new();
+        let id = seed_job(&state).await;
+        {
+            let mut jobs = state.jobs.write().await;
+            let record = jobs.get_mut(&id).unwrap();
+            record.job.target_url = format!("http://{address}/echo");
+            record.job.concurrency = 1;
+            record.job.parameters = vec!["q".to_owned(); 3];
+        }
+        let mut events = state.subscribe(id).await.unwrap();
+        let runner_state = state.clone();
+        let runner =
+            tokio::spawn(async move { crate::fuzzer::worker::run_job(runner_state, id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let LiveEvent::ProgressUpdate(update) = events.recv().await.unwrap() {
+                    if update.sent == 1 {
+                        assert!(calls.load(Ordering::SeqCst) < 6, "progress must be live");
+                        break;
+                    }
+                }
+            }
+            runner.await.unwrap();
+        })
+        .await
+        .unwrap();
+        let snapshot = state.get_job_snapshot(id).await.unwrap();
+        assert_eq!(snapshot.status, JobStatus::Completed);
+        assert_eq!(snapshot.progress.sent, 6);
+        assert_eq!(snapshot.progress.total_payloads, 6);
+        assert_eq!(snapshot.progress.findings_count, 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_starts_worker_and_records_request_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Keep the port reserved while closing every accepted connection.
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            }
+        });
+        let state = AppState::new();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target_url": format!("http://{address}/echo"),
+                            "parameters": ["q"], "payload_categories": ["xss"],
+                            "concurrency": 1, "authorization_confirmed": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let job: Job = serde_json::from_value(response_json(response).await).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = state.get_job_snapshot(job.id).await.unwrap();
+                if snapshot.status == JobStatus::Failed {
+                    assert_eq!(snapshot.progress.sent, 2);
+                    assert_eq!(snapshot.progress.findings_count, 0);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_progress_finding_and_completion_events_over_websocket() {
+        let state = AppState::new();
+        let job_id = seed_job(&state).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(server_state)).await.unwrap();
+        });
+
+        let (mut socket, response) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/jobs/{job_id}/live"))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        let finding = Finding {
+            id: Uuid::new_v4(),
+            category: PayloadCategory::Xss,
+            parameter: "q".to_owned(),
+            payload_used: "marker".to_owned(),
+            evidence: "marker reflected".to_owned(),
+            severity: Severity::Medium,
+            timestamp: Utc::now().to_rfc3339(),
+        };
+        assert!(
+            state
+                .publish_progress(job_id, ProgressUpdate { sent: 1, total: 3 },)
+                .await
+        );
+        assert!(state.publish_finding(job_id, finding).await);
+        assert!(state.publish_completed(job_id).await);
+
+        let mut event_names = Vec::new();
+        for _ in 0..3 {
+            let message = socket.next().await.unwrap().unwrap();
+            let Message::Text(payload) = message else {
+                panic!("expected a text WebSocket event");
+            };
+            let event: Value = serde_json::from_str(&payload).unwrap();
+            event_names.push(event["event"].as_str().unwrap().to_owned());
+        }
+
+        assert_eq!(
+            event_names,
+            vec![
+                "progress_update".to_owned(),
+                "finding_detected".to_owned(),
+                "job_completed".to_owned()
+            ]
+        );
+        server.abort();
+    }
+}
