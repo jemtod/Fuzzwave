@@ -193,6 +193,10 @@ The `finding_detected` event carries a finding object in its `data` field:
 `job_completed` signals that processing has ended, including when the job has
 failed. Read the final status through REST. Events go only to connected
 subscribers and are not replayed. Use REST to recover any missed snapshot data.
+The server closes the connection after `job_completed`. A client connecting to
+an already completed or failed job receives that terminal event immediately,
+then the connection closes. Disconnected clients release their subscriptions;
+outbound WebSocket writes have a 5-second timeout.
 
 ## Configuration and limits
 
