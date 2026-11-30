@@ -1,67 +1,67 @@
 # Fuzzwave
 
-Fuzzwave adalah tool pengujian parameter HTTP yang berjalan secara lokal.
-Engine Rust mengirim payload melalui query parameter, memeriksa respons, dan
-menyimpan indikasi temuan. Dashboard menampilkan progress serta evidence melalui
-REST API dan WebSocket.
+Fuzzwave is a local HTTP parameter testing tool. Its Rust engine sends payloads
+through query parameters, inspects responses, and records potential findings.
+The dashboard displays progress and evidence through REST API snapshots and
+WebSocket events.
 
-Tool ini membantu pemeriksaan awal terhadap refleksi input, pesan error database
-atau template, dan marker isi file sistem. Hasil detector merupakan **indikasi**,
-bukan konfirmasi kerentanan. Setiap temuan perlu diverifikasi secara manual.
+Use it for initial checks of reflected input, database or template error
+messages, and system file content markers. Detector results are **indications**,
+not confirmed vulnerabilities. Verify each finding manually.
 
-> Gunakan hanya pada target milik sendiri atau target dengan izin pengujian
-> yang jelas. Pembuatan job memerlukan `authorization_confirmed: true`.
+> Test only systems you own or have explicit permission to assess.
+> Creating a job requires `authorization_confirmed: true`.
 
-## Fitur
+## Features
 
-- Worker pool dengan concurrency yang dapat diatur.
-- Katalog payload untuk `xss`, `sqli`, `ssti`, dan `path_traversal`.
-- Deteksi refleksi payload, pesan error, dan marker file dari respons.
-- Dashboard untuk membuat job, melihat progress, memfilter severity, dan membuka evidence.
-- Pembaruan live melalui WebSocket dengan fallback snapshot REST.
-- Buka kembali job menggunakan UUID selama engine yang sama masih berjalan.
-- Pengujian otomatis menggunakan target HTTP lokal tiruan.
+- Worker pool with configurable concurrency.
+- Payload catalogs for `xss`, `sqli`, `ssti`, and `path_traversal`.
+- Response checks for reflected payloads, error messages, and file content markers.
+- Dashboard for creating jobs, tracking progress, filtering severity, and inspecting evidence.
+- Live WebSocket updates with REST snapshot fallback.
+- Reopen jobs by UUID while the same engine instance is running.
+- Automated tests using local HTTP test servers.
 
-### Kategori deteksi
+### Detection categories
 
-| Kategori | Yang diperiksa | Batas interpretasi |
+| Category | What it checks | Interpretation limits |
 | --- | --- | --- |
-| `xss` | Payload dipantulkan dalam body respons | Refleksi input belum membuktikan eksekusi JavaScript. |
-| `sqli` | Pola pesan error database | Pesan error belum membuktikan SQL injection yang dapat dieksploitasi. |
-| `ssti` | Pola pesan error template | Belum melakukan konfirmasi evaluasi ekspresi template. |
-| `path_traversal` | Marker isi file Unix atau Windows | Hasil perlu dibandingkan dengan perilaku normal target. |
+| `xss` | Payload reflection in the response body | Reflected input does not prove JavaScript execution. |
+| `sqli` | Database error message patterns | Error messages do not prove exploitable SQL injection. |
+| `ssti` | Template error message patterns | The detector does not confirm template expression evaluation. |
+| `path_traversal` | Unix or Windows file content markers | Compare findings with the target's normal behavior. |
 
-## Prasyarat
+## Requirements
 
-- Rust toolchain dengan `cargo`.
-- Node.js 22.12+ atau 24+ dan npm untuk dashboard.
-- Python 3 hanya jika ingin menjalankan contoh target lab di bawah.
-- Chromium Playwright hanya untuk menjalankan tes browser.
+- A Rust toolchain with `cargo`.
+- Node.js 22.12+ or 24+ and npm for the dashboard.
+- Python 3 only for the optional local lab example below.
+- Playwright Chromium only for browser tests.
 
-## Instalasi dan menjalankan
+## Installation and startup
 
-Clone proyek:
+Clone the project:
 
 ```bash
 git clone https://github.com/jemtod/Fuzzwave.git
 cd Fuzzwave
 ```
 
-Jalankan engine pada terminal pertama:
+Start the engine in the first terminal:
 
 ```bash
 cd engine
 cargo run --release
 ```
 
-Engine menggunakan `http://127.0.0.1:8080`. Verifikasi dari terminal lain:
+The engine listens at `http://127.0.0.1:8080`. Check it from another terminal:
 
 ```bash
 curl http://127.0.0.1:8080/health
 # ok
 ```
 
-Jalankan dashboard pada terminal kedua, dari root proyek:
+Start the dashboard in a second terminal, from the project root:
 
 ```bash
 cd dashboard
@@ -69,36 +69,40 @@ npm ci
 npm run dev
 ```
 
-Buka **http://127.0.0.1:5173** di browser. Dashboard dan engine secara default
-hanya mendengarkan pada loopback.
+Open **http://127.0.0.1:5173** in your browser. By default, both the dashboard
+and the engine bind to loopback only.
 
-## Menggunakan dashboard
+## Using the dashboard
 
-1. Isi **URL target** dengan endpoint HTTP atau HTTPS yang Anda miliki izinnya.
-2. Isi **Parameter query**, dipisahkan koma atau baris baru, misalnya `q, search`.
-3. Pilih kategori payload dan concurrency.
-4. Periksa estimasi request, lalu centang konfirmasi izin.
-5. Pilih **Jalankan job**.
-6. Pantau status dan progress di panel hasil. Pilih severity untuk menyaring
-   temuan, lalu buka baris finding untuk membaca payload dan evidence.
+The dashboard currently uses Indonesian labels. The instructions below include
+those labels so you can identify the controls.
 
-Konfirmasi izin direset setelah job berhasil dibuat. Payload dan evidence
-ditampilkan sebagai teks, bukan dirender sebagai HTML.
+1. Enter an authorized HTTP or HTTPS endpoint in **URL target** (target URL).
+2. Enter query parameter names in **Parameter query**, separated by commas or
+   newlines, such as `q, search`.
+3. Select payload categories and concurrency.
+4. Check the estimated request count and select the authorization checkbox.
+5. Select **Jalankan job** (run job).
+6. Watch the job status and progress in the results panel. Filter by severity
+   and expand a finding to inspect its payload and evidence.
 
-ID job disimpan pada fragment URL. Reload halaman akan membuka kembali job
-tersebut. Untuk job lain, masukkan UUID pada **Buka job dengan ID**. Cara ini
-hanya berlaku selama engine belum dihentikan atau dimulai ulang.
+The authorization checkbox resets after a job is successfully created.
+Payloads and evidence appear as text rather than rendered HTML.
 
-WebSocket memicu pembaruan snapshot; dashboard juga mengambil snapshot REST
-setiap 2 detik selama job berjalan. Jika koneksi live putus, dashboard tetap
-memakai REST dan mencoba menghubungkan WebSocket kembali dengan backoff
-hingga 15 detik.
+The dashboard stores the job ID in the URL fragment. Reloading the page reopens
+that job. To open another job, enter its UUID in **Buka job dengan ID** (open job
+by ID). This works only while the same engine instance is running.
 
-### Mencoba dengan target lab lokal
+WebSocket events trigger snapshot updates. The dashboard also fetches REST
+snapshots every 2 seconds while a job is running. If the live connection drops,
+it continues using REST and retries the WebSocket connection with a backoff
+of up to 15 seconds.
 
-Contoh berikut menjalankan endpoint yang sengaja memantulkan query parameter
-sebagai teks. Jalankan pada terminal terpisah untuk mencoba kategori `xss`
-tanpa mengirim request ke layanan eksternal:
+### Try a local lab target
+
+This example runs an endpoint that deliberately reflects query parameters as
+plain text. Start it in a separate terminal to try the `xss` category without
+sending requests to an external service:
 
 ```bash
 python3 - <<'PY'
@@ -120,22 +124,22 @@ HTTPServer(("127.0.0.1", 3000), Echo).serve_forever()
 PY
 ```
 
-Gunakan target `http://127.0.0.1:3000/echo`, parameter `q`, dan kategori `xss`.
-Katalog saat ini memiliki dua payload per kategori, sehingga konfigurasi ini
-menghasilkan dua request. Refleksi yang terdeteksi pada lab ini tidak berarti
-JavaScript dieksekusi.
+Use `http://127.0.0.1:3000/echo` as the target, `q` as the parameter, and `xss`
+as the category. The current catalog has two payloads per category, so this
+configuration produces two requests. Reflection detected in this lab does not
+mean JavaScript has executed.
 
-## Menggunakan REST API
+## Using the REST API
 
-| Metode | Endpoint | Fungsi |
+| Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Memeriksa engine; respons teks `ok`. |
-| `POST` | `/jobs` | Membuat dan otomatis menjalankan job. |
-| `GET` | `/jobs/{id}` | Membaca konfigurasi, status, dan progress job. |
-| `GET` | `/jobs/{id}/findings` | Membaca array finding yang tersimpan. |
-| WebSocket | `/jobs/{id}/live` | Berlangganan event job yang sedang berjalan. |
+| `GET` | `/health` | Check the engine; returns the text `ok`. |
+| `POST` | `/jobs` | Create and automatically start a job. |
+| `GET` | `/jobs/{id}` | Read job configuration, status, and progress. |
+| `GET` | `/jobs/{id}/findings` | Read the array of stored findings. |
+| WebSocket | `/jobs/{id}/live` | Subscribe to events for a running job. |
 
-Contoh pembuatan job untuk lab lokal di atas:
+Create a job for the local lab above:
 
 ```bash
 curl -X POST http://127.0.0.1:8080/jobs \
@@ -149,85 +153,85 @@ curl -X POST http://127.0.0.1:8080/jobs \
   }'
 ```
 
-Respons sukses menggunakan HTTP `201` dan memuat objek job dengan `id` berupa
-UUID serta status awal `pending`. Worker menjalankan job di background.
-Gunakan UUID tersebut untuk membaca hasil:
+A successful response uses HTTP `201` and contains a job object with a UUID
+`id` and an initial status of `pending`. The worker runs the job in the
+background. Use the returned UUID to read the results:
 
 ```bash
-JOB_ID='ganti-dengan-uuid-dari-respons'
+JOB_ID='replace-with-the-uuid-from-the-response'
 curl "http://127.0.0.1:8080/jobs/$JOB_ID"
 curl "http://127.0.0.1:8080/jobs/$JOB_ID/findings"
 ```
 
-Status job adalah `pending`, `running`, `completed`, atau `failed`.
-`progress.total_payloads` menghitung seluruh kombinasi parameter dan payload;
-`progress.sent` menghitung unit request yang sudah selesai diproses, termasuk
-yang gagal. `progress.findings_count` menghitung finding yang tersimpan.
+Job status is `pending`, `running`, `completed`, or `failed`.
+`progress.total_payloads` counts all parameter and payload combinations.
+`progress.sent` counts request units that have finished processing, including
+failed requests. `progress.findings_count` counts stored findings.
 
-Jika satu atau lebih request gagal, status akhir job menjadi `failed`.
-Request lainnya tetap diproses dan finding yang terkumpul tetap tersedia.
-HTTP error dari target sendiri tidak otomatis menjadi kegagalan transport;
-body respons tetap diperiksa detector.
+If one or more requests fail, the final job status becomes `failed`. Other
+requests continue processing, and collected findings remain available. An HTTP
+error status returned by the target is not automatically a transport failure;
+the detector still inspects the response body.
 
-### Event WebSocket
+### WebSocket events
 
-Hubungkan klien WebSocket ke `ws://127.0.0.1:8080/jobs/{id}/live`.
-Bentuk event:
+Connect a WebSocket client to `ws://127.0.0.1:8080/jobs/{id}/live`.
+Events use this format:
 
 ```json
 {"event":"progress_update","data":{"sent":1,"total":2}}
 ```
 
-Event `finding_detected` memiliki field `data` berisi objek finding:
-`id`, `category`, `parameter`, `payload_used`, `evidence`, `severity`, dan
-`timestamp`. Severity menggunakan `info`, `low`, `medium`, atau `high`.
+The `finding_detected` event carries a finding object in its `data` field:
+`id`, `category`, `parameter`, `payload_used`, `evidence`, `severity`, and
+`timestamp`. Severity values are `info`, `low`, `medium`, and `high`.
 
 ```json
 {"event":"job_completed"}
 ```
 
-`job_completed` menandai proses berakhir, termasuk job yang gagal. Baca status
-akhir melalui REST. Event hanya dikirim ke subscriber yang sedang terhubung,
-tanpa replay; gunakan REST untuk memulihkan snapshot yang terlewat.
+`job_completed` signals that processing has ended, including when the job has
+failed. Read the final status through REST. Events go only to connected
+subscribers and are not replayed. Use REST to recover any missed snapshot data.
 
-## Konfigurasi dan batas
+## Configuration and limits
 
-| Pengaturan | Nilai saat ini |
+| Setting | Current value |
 | --- | --- |
-| Metode request target | `GET`, payload ditambahkan ke query parameter |
-| Concurrency default | 5; nilai API `0` juga menggunakan default |
-| Concurrency maksimum | 50 per job |
-| Timeout | 5 detik per request |
-| Jeda pengiriman | Minimal 100 ms antar giliran dalam satu job |
-| Parameter maksimum | 100 per job |
-| Request maksimum | 500 per job |
-| Katalog | 2 payload per kategori |
-| Redirect target | Tidak diikuti |
+| Target request method | `GET`, with the payload appended as a query parameter |
+| Default concurrency | 5; an API value of `0` also selects the default |
+| Maximum concurrency | 50 per job |
+| Timeout | 5 seconds per request |
+| Dispatch interval | At least 100 ms between request turns within a job |
+| Maximum parameters | 100 per job |
+| Maximum requests | 500 per job |
+| Payload catalog | 2 payloads per category |
+| Target redirects | Not followed |
 
-Kategori duplikat, nama parameter kosong, URL non-HTTP(S), serta request yang
-melampaui batas ditolak oleh API. Dashboard juga menolak nama parameter duplikat.
-Batas concurrency dan rate limit berlaku per job, bukan gabungan seluruh job.
+The API rejects duplicate categories, empty parameter names, non-HTTP(S) URLs,
+and requests that exceed the limits. The dashboard also rejects duplicate
+parameter names. Concurrency and rate limits apply per job, not across all jobs.
 
-Untuk mengubah alamat engine:
+To change the engine address:
 
 ```bash
 cd engine
 cargo run --release -- --bind 127.0.0.1:9090
-# Alternatif: FUZZWAVE_BIND=127.0.0.1:9090 cargo run --release
+# Alternative: FUZZWAVE_BIND=127.0.0.1:9090 cargo run --release
 ```
 
-Sesuaikan tujuan proxy dashboard pada terminal dashboard:
+Set the dashboard proxy target in the dashboard terminal:
 
 ```bash
 FUZZWAVE_ENGINE_URL=http://127.0.0.1:9090 npm run dev
 ```
 
-Proxy `/api` meneruskan REST dan upgrade WebSocket ke engine. Engine tidak perlu
-diubah menjadi CORS terbuka untuk menjalankan dashboard lokal.
+The `/api` proxy forwards REST requests and WebSocket upgrades to the engine.
+Running the local dashboard does not require permissive CORS on the engine.
 
-## Build dan pengujian
+## Build and tests
 
-Pemeriksaan engine:
+Engine checks:
 
 ```bash
 cd engine
@@ -236,7 +240,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Build dashboard:
+Build the dashboard:
 
 ```bash
 cd dashboard
@@ -245,11 +249,12 @@ npm run build
 npm run preview
 ```
 
-Preview lokal tersedia di `http://127.0.0.1:4173` dan memakai proxy engine yang
-sama. Untuk hosting lain, server hosting harus meneruskan `/api` dan upgrade
-WebSocket ke engine. Folder `dist` saja tidak menyediakan proxy.
+The local preview runs at `http://127.0.0.1:4173` and uses the same engine proxy.
+For other hosting setups, configure the hosting server to forward `/api` and
+WebSocket upgrades to the engine. The `dist` folder alone does not provide a
+proxy.
 
-Tes browser desktop dan mobile:
+Run desktop and mobile browser tests:
 
 ```bash
 cd dashboard
@@ -257,50 +262,50 @@ npx playwright install chromium
 npm test
 ```
 
-Suite browser menjalankan engine pada port 28080, target tiruan pada 18081,
-dan dashboard pada 5174. Pastikan ketiga port tersebut kosong. Seluruh request
-pengujian menuju loopback. Cakupan tes meliputi pembuatan job, event WebSocket,
-fallback REST, reload, filter severity, validasi, kegagalan koneksi, keyboard,
-dan layout pada beberapa lebar layar.
+The browser suite starts the engine on port 28080, a test target on 18081,
+and the dashboard on 5174. Make sure all three ports are available. All test
+requests use loopback. Coverage includes job creation, WebSocket events, REST
+fallback, reload, severity filters, validation, connection failures, keyboard
+navigation, and layouts at several viewport widths.
 
-## Struktur proyek
+## Project structure
 
 ```text
 engine/
-  src/api/          REST API, state job, dan publisher WebSocket
-  src/fuzzer/       Katalog payload, worker HTTP, dan worker pool
-  src/detector/     Detector berbasis isi respons
-  src/types.rs      Kontrak data API
-  src/main.rs       Konfigurasi dan startup engine
+  src/api/          REST API, job state, and WebSocket publishing
+  src/fuzzer/       Payload catalog, HTTP worker, and worker pool
+  src/detector/     Response body detectors
+  src/types.rs      API data contracts
+  src/main.rs       Engine configuration and startup
 dashboard/
-  src/types/        Kontrak TypeScript yang mengikuti tipe engine
-  src/api.ts        Klien REST dan URL WebSocket
-  src/main.ts       Form job dan monitoring hasil
-  src/style.css     Layout dashboard
-  tests/            Tes browser dan target lokal tiruan
+  src/types/        TypeScript contracts matching the engine types
+  src/api.ts        REST client and WebSocket URL
+  src/main.ts       Job form and result monitoring
+  src/style.css     Dashboard layout
+  tests/            Browser tests and local HTTP test target
 ```
 
-## Batasan saat ini
+## Current limitations
 
-- Data job dan finding hanya berada di memori; hilang ketika engine berhenti.
-- Belum tersedia pembatalan job, daftar seluruh job, atau penyimpanan permanen.
-- Membuka job lain di dashboard tidak menghentikan job sebelumnya.
-- Belum mendukung request body, metode selain GET, header autentikasi target,
-  atau sesi login target.
-- Payload ditambahkan ke query; parameter yang sudah ada pada URL tidak diganti.
-- Detector belum membandingkan baseline respons, sehingga false positive dan
-  false negative tetap mungkin.
-- API belum memiliki autentikasi pengguna. Pertahankan bind loopback; jangan
-  mengekspos engine atau dashboard langsung ke jaringan publik.
+- Jobs and findings are stored in memory and disappear when the engine stops.
+- Job cancellation, a complete job list, and persistent storage are not available.
+- Opening another job in the dashboard does not stop the previous job.
+- Request bodies, methods other than GET, target authentication headers, and
+  target login sessions are not supported.
+- Payloads are appended to the query; existing URL parameters are not replaced.
+- Detectors do not compare against a baseline response, so false positives and
+  false negatives remain possible.
+- The API does not have user authentication. Keep the loopback bind address;
+  do not expose the engine or dashboard directly to the public network.
 
-## Pemecahan masalah
+## Troubleshooting
 
-| Masalah | Pemeriksaan |
+| Problem | What to check |
 | --- | --- |
-| Engine tidak terjangkau | Jalankan engine dan periksa `/health`; cocokkan `FUZZWAVE_ENGINE_URL` jika port diubah. |
-| Job berakhir `failed` | Pastikan target bisa dijangkau dari komputer engine dan merespons sebelum timeout. |
-| ID job tidak ditemukan | Periksa UUID dan pastikan engine belum dimulai ulang. |
-| Koneksi live terputus | Dashboard memakai REST sementara; periksa dukungan upgrade WebSocket pada proxy. |
-| Port sudah digunakan | Hentikan proses milik Anda yang memakai port tersebut atau gunakan konfigurasi port lain. |
-| npm gagal menulis cache | Gunakan direktori writable, misalnya `npm ci --cache /tmp/fuzzwave-npm`. |
-| Cargo gagal menulis cache | Jalankan dengan `CARGO_HOME=/tmp/fuzzwave-cargo cargo test` jika cache default tidak writable. |
+| Engine is unreachable | Start the engine and check `/health`; update `FUZZWAVE_ENGINE_URL` if you changed the port. |
+| Job ends with `failed` | Make sure the target is reachable from the engine's machine and responds before the timeout. |
+| Job ID is not found | Check the UUID and make sure the engine has not restarted. |
+| Live connection drops | The dashboard falls back to REST; check WebSocket upgrade support in your proxy. |
+| Port is already in use | Stop your process using that port or configure a different port. |
+| npm cannot write to its cache | Use a writable directory, such as `npm ci --cache /tmp/fuzzwave-npm`. |
+| Cargo cannot write to its cache | Use `CARGO_HOME=/tmp/fuzzwave-cargo cargo test` if the default cache is not writable. |
