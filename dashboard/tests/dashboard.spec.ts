@@ -1,0 +1,130 @@
+import { expect, test, type Page } from '@playwright/test';
+
+async function prepare(page: Page, path = '/echo') {
+  await page.goto('/');
+  await expect(page.getByText('Engine terhubung', { exact: true })).toBeVisible();
+  await page.getByLabel('URL target', { exact: true }).fill(`http://127.0.0.1:18081${path}`);
+  await page.getByLabel('Parameter query', { exact: true }).fill('q, search');
+  await page.getByLabel('Saya memiliki izin').check();
+}
+
+test('creates a real job, streams events, filters findings and restores after reload', async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await prepare(page);
+  await expect(page.locator('#budget')).toHaveText('4 / 500 request');
+  let frames = 0;
+  page.on('websocket', ws => {
+    if (ws.url().includes('/live')) ws.on('framereceived', () => frames++);
+  });
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#progress-text')).toHaveText('4 / 4');
+  await expect(page.locator('#finding-count')).toHaveText('4');
+  expect(frames).toBeGreaterThan(0);
+  await expect(page.getByLabel('Saya memiliki izin')).not.toBeChecked();
+  await page.locator('summary').first().click();
+  await expect(page.locator('details').first().locator('pre').first()).toContainText('fuzzwave-xss-marker');
+  expect(await page.locator('pre').allTextContents()).toContain('<fuzzwave-xss-marker>');
+  expect(await page.locator('fuzzwave-xss-marker').count()).toBe(0);
+  await page.waitForTimeout(2200);
+  await expect(page.locator('details').first()).toHaveAttribute('open', '');
+  await page.getByLabel('Severity', { exact: true }).selectOption('high');
+  await expect(page.locator('#empty-findings')).toHaveText('Tidak ada temuan dengan severity yang dipilih.');
+  await page.getByLabel('Severity', { exact: true }).selectOption('medium');
+  await expect(page.locator('#findings details')).toHaveCount(4);
+  await page.getByLabel('Severity', { exact: true }).selectOption('low');
+  await expect(page.locator('#findings details')).toHaveCount(0);
+  await page.getByLabel('Severity', { exact: true }).selectOption('info');
+  await expect(page.locator('#findings details')).toHaveCount(0);
+  await page.getByLabel('Severity', { exact: true }).selectOption('all');
+  const id = await page.locator('#active-id').textContent();
+  await page.reload();
+  await expect(page.locator('#finding-count')).toHaveText('4');
+  await expect(page.locator('#active-id')).toHaveText(id!);
+  await page.getByRole('button', { name: 'Buka job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  for (const width of [320, 640, 850, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.setViewportSize({ width: info.project.name === 'mobile' ? 390 : 1440, height: 1000 });
+  await page.screenshot({ path: test.info().outputPath('completed.png'), fullPage: true });
+  expect(errors).toEqual([]);
+});
+
+test('validates categories, duplicate parameters, request limit and explicit authorization', async ({ page }) => {
+  await prepare(page);
+  await page.getByLabel('XSS', { exact: false }).uncheck();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#form-error')).toContainText('Pilih setidaknya');
+  for (const name of ['XSS', 'SQL injection', 'SSTI', 'Path traversal']) await page.getByLabel(name, { exact: false }).check();
+  await page.locator('#parameters').fill(Array.from({ length: 63 }, (_, i) => `q${i}`).join(','));
+  await expect(page.locator('#budget')).toHaveText('504 / 500 request');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#form-error')).toContainText('melebihi 500');
+  await page.locator('#parameters').fill('q,q');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#form-error')).toContainText('duplikat');
+  await page.locator('#parameters').fill('q');
+  await page.locator('#concurrency').fill('51');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  expect(await page.locator('#concurrency').evaluate((node: HTMLInputElement) => node.validity.rangeOverflow)).toBe(true);
+  await page.locator('#concurrency').fill('2');
+  await page.getByLabel('Saya memiliki izin').uncheck();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#active-job')).toBeHidden();
+});
+
+test('REST fallback completes a real job when WebSocket is unavailable', async ({ page }) => {
+  await page.routeWebSocket('**/api/jobs/*/live', ws => ws.close());
+  await prepare(page);
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai', { timeout: 10000 });
+  await expect(page.locator('#finding-count')).toHaveText('4');
+});
+
+test('shows empty results, failed jobs, invalid and missing job IDs', async ({ page }) => {
+  await prepare(page, '/quiet');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#empty-findings')).toContainText('Tidak ada indikasi yang terdeteksi');
+  await page.locator('#target').fill('http://127.0.0.1:18081/disconnect');
+  await page.getByLabel('Saya memiliki izin').check();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Gagal');
+  await expect(page.locator('#job-summary')).toContainText('kegagalan request');
+  await page.locator('#job-id').fill('invalid');
+  await page.getByRole('button', { name: 'Buka job' }).click();
+  await expect(page.locator('#resume-error')).toContainText('format UUID');
+  await page.locator('#job-id').fill('00000000-0000-0000-0000-000000000000');
+  await page.getByRole('button', { name: 'Buka job' }).click();
+  await expect(page.locator('#resume-error')).toContainText('job tidak ditemukan');
+});
+
+test('keeps keyboard focus visible and reflows at 200 percent text size', async ({ page }) => {
+  await page.goto('/');
+  await page.keyboard.press('Tab');
+  await expect(page.locator('.skip-link')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await page.locator('#target').focus();
+  expect(await page.locator('#target').evaluate(node => getComputedStyle(node).outlineStyle)).not.toBe('none');
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#parameters')).toBeFocused();
+  await page.locator('html').evaluate(node => node.style.fontSize = '200%');
+  await page.setViewportSize({ width: 640, height: 900 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('explains engine outage and failed creation without clearing input', async ({ page }) => {
+  await page.route('**/api/**', route => route.abort());
+  await page.goto('/');
+  await expect(page.locator('#engine-status')).toContainText('Engine tidak terjangkau');
+  await page.locator('#target').fill('http://127.0.0.1:18081/echo');
+  await page.locator('#parameters').fill('q');
+  await page.getByLabel('Saya memiliki izin').check();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#form-error')).toBeVisible();
+  await expect(page.locator('#target')).toHaveValue('http://127.0.0.1:18081/echo');
+  await expect(page.getByRole('button', { name: 'Jalankan job' })).toBeEnabled();
+});
