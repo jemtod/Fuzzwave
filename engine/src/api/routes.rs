@@ -60,9 +60,14 @@ struct JobRecord {
 }
 
 impl AppState {
-    pub async fn subscribe(&self, id: Uuid) -> Option<broadcast::Receiver<LiveEvent>> {
+    pub async fn subscribe(&self, id: Uuid) -> Option<(broadcast::Receiver<LiveEvent>, bool)> {
         let jobs = self.jobs.read().await;
-        jobs.get(&id).map(|record| record.events.subscribe())
+        jobs.get(&id).map(|record| {
+            // Subscribe and inspect terminal state under the same lock so a
+            // completion cannot fall between these operations.
+            let finished = matches!(record.job.status, JobStatus::Completed | JobStatus::Failed);
+            (record.events.subscribe(), finished)
+        })
     }
 
     #[allow(dead_code)]
@@ -457,7 +462,7 @@ mod tests {
             record.job.concurrency = 1;
             record.job.parameters = vec!["q".to_owned(); 3];
         }
-        let mut events = state.subscribe(id).await.unwrap();
+        let (mut events, _) = state.subscribe(id).await.unwrap();
         let runner_state = state.clone();
         let runner =
             tokio::spawn(async move { crate::fuzzer::worker::run_job(runner_state, id).await });
@@ -529,6 +534,51 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn late_clients_receive_completion_for_completed_and_failed_jobs() {
+        for failed in [false, true] {
+            let state = AppState::new();
+            let job_id = seed_job(&state).await;
+            if failed {
+                state.publish_failed(job_id).await;
+            } else {
+                state.publish_completed(job_id).await;
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server_state = state.clone();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router(server_state)).await.unwrap();
+            });
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{address}/jobs/{job_id}/live"))
+                    .await
+                    .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let Message::Text(payload) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected terminal event");
+                };
+                let event: Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(event["event"], "job_completed");
+                assert!(matches!(
+                    socket.next().await.unwrap().unwrap(),
+                    Message::Close(_)
+                ));
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                state.get_job_snapshot(job_id).await.unwrap().status,
+                if failed {
+                    JobStatus::Failed
+                } else {
+                    JobStatus::Completed
+                }
+            );
+            server.abort();
+        }
     }
 
     #[tokio::test]
