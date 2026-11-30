@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#182b36" />
+    <title>fuzzwave | Konsol pengujian HTTP</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace">Lewati ke ruang kerja</a>
+    <header class="masthead">
+      <div class="brand">fuzz<strong>wave</strong><span>Konsol pengujian HTTP</span></div>
+      <p id="engine-status" role="status">Memeriksa engine…</p>
+    </header>
+    <main id="workspace">
+      <div class="page-heading">
+        <div><h1>Uji parameter. Tinjau respons.</h1><p>Kirim payload ke target berizin dan periksa indikasi dari responsnya.</p></div>
+        <span class="edition">Workspace lokal / 01</span>
+      </div>
+      <div class="workspace">
+        <section class="setup" aria-labelledby="setup-heading">
+          <div class="section-heading"><h2 id="setup-heading">Job baru</h2><span>Konfigurasi request</span></div>
+          <form id="job-form">
+            <fieldset id="job-fields">
+              <label for="target">URL target</label>
+              <input id="target" name="target" type="url" placeholder="http://127.0.0.1:3000/echo" required aria-describedby="target-help" />
+              <p class="help" id="target-help">HTTP atau HTTPS. Hanya target dalam scope izin Anda.</p>
+              <label for="parameters">Parameter query</label>
+              <textarea id="parameters" name="parameters" rows="2" placeholder="q, search" required aria-describedby="parameters-help"></textarea>
+              <p class="help" id="parameters-help">Pisahkan dengan koma atau baris baru. Maksimum 100 parameter.</p>
+              <fieldset class="categories">
+                <legend>Kategori payload</legend>
+                <label><input type="checkbox" name="category" value="xss" checked /><span>XSS<small>Refleksi payload</small></span></label>
+                <label><input type="checkbox" name="category" value="sqli" /><span>SQL injection<small>Pesan error database</small></span></label>
+                <label><input type="checkbox" name="category" value="ssti" /><span>SSTI<small>Pesan error template</small></span></label>
+                <label><input type="checkbox" name="category" value="path_traversal" /><span>Path traversal<small>Marker isi file sistem</small></span></label>
+              </fieldset>
+              <div class="request-settings"><div><label for="concurrency">Concurrency</label><input id="concurrency" name="concurrency" type="number" min="1" max="50" value="5" required /></div><p>Maks. 50 worker<br />Timeout 5 detik<br />Jeda 100 ms / job</p></div>
+              <p class="budget" id="budget" aria-live="polite">0 / 500 request</p>
+              <label class="authorization"><input id="authorization" name="authorization" type="checkbox" required /><span>Saya memiliki izin untuk menguji target ini.</span></label>
+              <button class="primary" type="submit" id="start-job">Jalankan job</button>
+              <p class="form-message" id="form-error" role="alert" hidden></p>
+            </fieldset>
+          </form>
+          <p class="help scope-note">Satu GET per kombinasi parameter dan payload. Redirect tidak diikuti.</p>
+        </section>
+        <section class="results" aria-labelledby="results-heading">
+          <div class="section-heading"><h2 id="results-heading">Hasil pengujian</h2><span id="live-status" role="status">Belum ada job</span></div>
+          <form id="resume-form" class="resume-form"><div><label for="job-id">Buka job dengan ID</label><input id="job-id" placeholder="UUID dari engine yang sedang berjalan" required /></div><button type="submit">Buka job</button></form>
+          <p id="resume-error" class="form-message" role="alert" hidden></p>
+          <p id="monitor-error" class="form-message" role="alert" hidden></p>
+          <div id="empty-job" class="empty-state"><span class="empty-index" aria-hidden="true">[ / ]</span><h3>Respons pertama dimulai di sini.</h3><p>Konfigurasikan target dan jalankan job. Progress serta indikasi temuan akan muncul selama pengujian.</p></div>
+          <div id="active-job" hidden>
+            <div class="job-header"><div><h3 id="job-target"></h3><p class="mono" id="active-id"></p></div><span class="job-status" id="job-status"></span></div>
+            <div class="progress-label"><label for="job-progress">Request selesai diproses</label><strong id="progress-text">0 / 0</strong></div>
+            <progress id="job-progress" max="1" value="0">0%</progress>
+            <p class="help" id="job-summary" aria-live="polite"></p>
+            <div class="findings-heading"><h3>Indikasi temuan <span id="finding-count">0</span></h3><div class="severity-filter"><label for="severity">Severity</label><select id="severity"><option value="all">Semua</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Info</option></select></div></div>
+            <p class="help">Indikasi otomatis perlu diverifikasi manual; refleksi payload belum membuktikan XSS.</p>
+            <p id="empty-findings" class="empty-findings">Belum ada indikasi temuan. Menunggu respons worker.</p>
+            <div id="findings"></div>
+          </div>
+          <p class="results-note">Data job berada di memori engine. Hasil hilang saat engine dihentikan.</p>
+        </section>
+      </div>
+    </main>
+    <footer><span>fuzzwave / pengujian aktif dengan izin</span><span>REST snapshot + WebSocket live</span></footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
