@@ -1,0 +1,18 @@
+/engine/target/
+/dashboard/node_modules/
+/dashboard/dist/
+/dashboard/test-results/
+/dashboard/playwright-report/
+*.log
+
+# Local configuration, credentials, and editor files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.agents/
+.codex/
+.aws/
