@@ -206,6 +206,7 @@ outbound WebSocket writes have a 5-second timeout.
 | Default concurrency | 5; an API value of `0` also selects the default |
 | Maximum concurrency | 50 per job |
 | Timeout | 5 seconds per request |
+| Response body inspected | First 1 MiB per request |
 | Dispatch interval | At least 100 ms between request turns within a job |
 | Maximum parameters | 100 per job |
 | Maximum requests | 500 per job |
@@ -215,6 +216,8 @@ outbound WebSocket writes have a 5-second timeout.
 The API rejects duplicate categories, empty parameter names, non-HTTP(S) URLs,
 and requests that exceed the limits. The dashboard also rejects duplicate
 parameter names. Concurrency and rate limits apply per job, not across all jobs.
+When a response is truncated at the inspection limit, matching findings note
+that only the response prefix was inspected; patterns beyond the limit are not checked.
 
 To change the engine address:
 

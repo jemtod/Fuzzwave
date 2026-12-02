@@ -21,6 +21,7 @@ use crate::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_TOTAL_REQUESTS: usize = 500;
+const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum WorkerError {
@@ -53,6 +54,7 @@ pub struct ResponseSnapshot {
     pub final_url: String,
     pub status_code: u16,
     pub body: String,
+    pub body_truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +119,7 @@ impl Worker {
 
         let status_code = response.status().as_u16();
         let final_url = response.url().to_string();
-        let body = match response.text().await {
+        let (body, body_truncated) = match read_limited_body(response).await {
             Ok(body) => body,
             Err(error) => {
                 job.status = JobStatus::Failed;
@@ -130,8 +132,45 @@ impl Worker {
             final_url,
             status_code,
             body,
+            body_truncated,
         })
     }
+}
+
+async fn read_limited_body(
+    mut response: reqwest::Response,
+) -> Result<(String, bool), reqwest::Error> {
+    let content_length = response.content_length();
+    let initial_capacity = content_length
+        .map(|length| length.min(MAX_RESPONSE_BODY_BYTES as u64) as usize)
+        .unwrap_or(8 * 1024);
+    let mut body = Vec::with_capacity(initial_capacity);
+    let mut body_truncated = content_length
+        .is_some_and(|content_length| content_length > MAX_RESPONSE_BODY_BYTES as u64);
+
+    while body.len() < MAX_RESPONSE_BODY_BYTES {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        let remaining = MAX_RESPONSE_BODY_BYTES - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            body_truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    // With no Content-Length, reaching the cap is conservatively treated as
+    // truncation because checking for more data would require another chunk.
+    if body.len() == MAX_RESPONSE_BODY_BYTES && content_length.is_none() {
+        body_truncated = true;
+    }
+
+    let body = String::from_utf8(body).unwrap_or_else(|invalid_utf8| {
+        String::from_utf8_lossy(invalid_utf8.as_bytes()).into_owned()
+    });
+    Ok((body, body_truncated))
 }
 
 fn build_request_url(target_url: &str, parameter: &str, payload: &str) -> Result<Url, WorkerError> {
@@ -238,7 +277,14 @@ async fn execute_one(
 ) -> Result<Option<Finding>, WorkerError> {
     let mut unit = Job::new(&target_url, &parameter, category, &payload);
     let response = worker.execute(&mut unit).await?;
-    let detection = detect(category, &payload, &response.body);
+    let mut detection = detect(category, &payload, &response.body);
+    if response.body_truncated {
+        if let Some(detection) = &mut detection {
+            detection.evidence.push_str(&format!(
+                " (analisis dibatasi pada {MAX_RESPONSE_BODY_BYTES} byte pertama respons)"
+            ));
+        }
+    }
     Ok(detection.map(|detection| Finding {
         id: Uuid::new_v4(),
         category,
@@ -253,7 +299,8 @@ async fn execute_one(
 fn detect(category: PayloadCategory, payload: &str, body: &str) -> Option<Detection> {
     match category {
         PayloadCategory::Xss => reflection::detect(payload, body),
-        PayloadCategory::Sqli | PayloadCategory::Ssti => error_based::detect(body),
+        PayloadCategory::Sqli => error_based::detect_database_error(body),
+        PayloadCategory::Ssti => error_based::detect_template_error(body),
         PayloadCategory::PathTraversal => path_traversal::detect(body),
     }
 }
@@ -262,7 +309,14 @@ fn detect(category: PayloadCategory, payload: &str, body: &str) -> Option<Detect
 mod tests {
     use std::collections::HashMap;
 
-    use axum::{extract::Query, routing::get, Router};
+    use axum::{
+        body::{Body, Bytes},
+        extract::Query,
+        response::Response,
+        routing::get,
+        Router,
+    };
+    use std::convert::Infallible;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -297,9 +351,70 @@ mod tests {
         assert_eq!(response.status_code, 200);
         assert!(response.final_url.contains("q=%3Cfuzz-marker%3E"));
         assert_eq!(response.body, payload);
+        assert!(!response.body_truncated);
         assert_eq!(job.status, JobStatus::Completed);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn caps_large_response_body_and_marks_it_truncated() {
+        let target = Router::new().route(
+            "/large",
+            get(|| async {
+                let chunks = [
+                    Ok::<_, Infallible>(Bytes::from(vec![b'x'; MAX_RESPONSE_BODY_BYTES / 2])),
+                    Ok::<_, Infallible>(Bytes::from(vec![b'y'; MAX_RESPONSE_BODY_BYTES / 2])),
+                    Ok::<_, Infallible>(Bytes::from(vec![b'z'; 32])),
+                ];
+                Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+        let worker = Worker::new(Duration::from_secs(2)).unwrap();
+        let mut job = Job::new(
+            format!("http://{address}/large"),
+            "q",
+            PayloadCategory::Xss,
+            "marker",
+        );
+
+        let response = worker.execute(&mut job).await.unwrap();
+
+        assert_eq!(response.body.len(), MAX_RESPONSE_BODY_BYTES);
+        assert!(response.body_truncated);
+        assert_eq!(job.status, JobStatus::Completed);
+        server.abort();
+    }
+
+    #[test]
+    fn sql_and_template_detectors_only_match_their_own_category() {
+        assert!(detect(
+            PayloadCategory::Sqli,
+            "payload",
+            "jinja2.exceptions.TemplateSyntaxError"
+        )
+        .is_none());
+        assert!(detect(
+            PayloadCategory::Ssti,
+            "payload",
+            "You have an error in your SQL syntax"
+        )
+        .is_none());
+        assert!(detect(
+            PayloadCategory::Sqli,
+            "payload",
+            "You have an error in your SQL syntax"
+        )
+        .is_some());
+        assert!(detect(
+            PayloadCategory::Ssti,
+            "payload",
+            "jinja2.exceptions.TemplateSyntaxError"
+        )
+        .is_some());
     }
 
     #[tokio::test]
