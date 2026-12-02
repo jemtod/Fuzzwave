@@ -14,6 +14,7 @@ export interface Finding {
 }
 export interface CreateJobRequest {
   target_url: string; parameters: string[]; payload_categories: PayloadCategory[];
+  headers: Record<string, string>;
   concurrency: number; authorization_confirmed: boolean;
 }
 export type LiveEvent =

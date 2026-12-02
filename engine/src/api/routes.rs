@@ -5,7 +5,7 @@ use std::{
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -24,6 +24,22 @@ const DEFAULT_CONCURRENCY: u16 = 5;
 const MAX_CONCURRENCY: u16 = 50;
 const MAX_PARAMETERS: usize = 100;
 const MAX_TOTAL_REQUESTS: usize = 500;
+const MAX_REQUEST_HEADERS: usize = 32;
+const MAX_REQUEST_HEADER_VALUE_BYTES: usize = 8 * 1024;
+const MAX_REQUEST_HEADERS_BYTES: usize = 16 * 1024;
+const RESTRICTED_REQUEST_HEADERS: &[&str] = &[
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 #[derive(Clone, Default)]
 pub struct AppState {
@@ -43,6 +59,14 @@ impl AppState {
             .map(|record| record.job.clone())
     }
 
+    pub async fn get_job_execution_snapshot(&self, id: Uuid) -> Option<(Job, HeaderMap)> {
+        self.jobs
+            .read()
+            .await
+            .get(&id)
+            .map(|record| (record.job.clone(), record.request_headers.clone()))
+    }
+
     pub async fn mark_running(&self, id: Uuid) -> bool {
         let mut jobs = self.jobs.write().await;
         let Some(record) = jobs.get_mut(&id) else {
@@ -57,6 +81,7 @@ struct JobRecord {
     job: Job,
     findings: Vec<Finding>,
     events: broadcast::Sender<LiveEvent>,
+    request_headers: HeaderMap,
 }
 
 impl AppState {
@@ -106,6 +131,7 @@ impl AppState {
                 return false;
             };
             record.job.status = JobStatus::Completed;
+            record.request_headers.clear();
             record.events.clone()
         };
         sender.send(LiveEvent::JobCompleted).is_ok()
@@ -118,6 +144,7 @@ impl AppState {
                 return false;
             };
             record.job.status = JobStatus::Failed;
+            record.request_headers.clear();
             record.events.clone()
         };
         sender.send(LiveEvent::JobCompleted).is_ok()
@@ -149,6 +176,11 @@ async fn create_job(
         );
     }
 
+    let request_headers = match parse_request_headers(&request.headers) {
+        Ok(headers) => headers,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+
     if let Err(message) = validate_create_job_request(&request) {
         return error_response(StatusCode::BAD_REQUEST, message);
     }
@@ -177,6 +209,7 @@ async fn create_job(
             job,
             findings: Vec::new(),
             events,
+            request_headers,
         },
     );
 
@@ -189,9 +222,8 @@ async fn create_job(
 }
 
 async fn get_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> impl IntoResponse {
-    let jobs = state.jobs.read().await;
-    match jobs.get(&id) {
-        Some(record) => (StatusCode::OK, Json(record.job.clone())).into_response(),
+    match state.get_job_snapshot(id).await {
+        Some(job) => (StatusCode::OK, Json(job)).into_response(),
         None => error_response(StatusCode::NOT_FOUND, "job tidak ditemukan"),
     }
 }
@@ -247,6 +279,45 @@ fn validate_create_job_request(request: &CreateJobRequest) -> Result<(), &'stati
     Ok(())
 }
 
+fn parse_request_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<HeaderMap, &'static str> {
+    if headers.len() > MAX_REQUEST_HEADERS {
+        return Err("jumlah header autentikasi melewati batas maksimum");
+    }
+
+    let mut parsed = HeaderMap::with_capacity(headers.len());
+    let mut normalized_names = HashSet::new();
+    let mut total_bytes = 0_usize;
+
+    for (name, value) in headers {
+        let normalized_name = name.to_ascii_lowercase();
+        if !normalized_names.insert(normalized_name.clone()) {
+            return Err("nama header autentikasi tidak boleh duplikat");
+        }
+
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "nama header autentikasi tidak valid")?;
+        if RESTRICTED_REQUEST_HEADERS.contains(&normalized_name.as_str()) {
+            return Err("header autentikasi tidak boleh mengatur header koneksi atau host");
+        }
+        if value.len() > MAX_REQUEST_HEADER_VALUE_BYTES {
+            return Err("nilai header autentikasi melewati batas maksimum");
+        }
+        let value = HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| "nilai header autentikasi tidak valid")?;
+        total_bytes = total_bytes
+            .saturating_add(name.as_str().len())
+            .saturating_add(value.as_bytes().len());
+        if total_bytes > MAX_REQUEST_HEADERS_BYTES {
+            return Err("ukuran total header autentikasi melewati batas maksimum");
+        }
+        parsed.insert(name, value);
+    }
+
+    Ok(parsed)
+}
+
 fn normalized_concurrency(concurrency: u16) -> u16 {
     if concurrency == 0 {
         DEFAULT_CONCURRENCY
@@ -271,7 +342,8 @@ mod tests {
     use chrono::Utc;
     use futures_util::StreamExt;
     use serde_json::{json, Value};
-    use tokio::{net::TcpListener, sync::broadcast};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{net::TcpListener, sync::broadcast, time::Duration};
     use tokio_tungstenite::tungstenite::Message;
     use tower::ServiceExt;
 
@@ -323,6 +395,7 @@ mod tests {
                 },
                 findings: Vec::new(),
                 events,
+                request_headers: HeaderMap::new(),
             },
         );
         id
@@ -411,6 +484,7 @@ mod tests {
             target_url: "http://127.0.0.1/echo".to_owned(),
             parameters: vec!["q".to_owned(); 100],
             payload_categories: vec![PayloadCategory::Xss, PayloadCategory::Xss],
+            headers: Default::default(),
             concurrency: 5,
             authorization_confirmed: true,
         };
@@ -429,6 +503,123 @@ mod tests {
         );
         request.parameters.truncate(83);
         assert!(validate_create_job_request(&request).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_restricted_duplicate_and_oversized_headers() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Host".to_owned(), "example.test".to_owned());
+        assert!(parse_request_headers(&headers).is_err());
+
+        headers.clear();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer secret\r\nX-Injected: yes".to_owned(),
+        );
+        assert!(parse_request_headers(&headers).is_err());
+
+        headers.clear();
+        headers.insert("Authorization".to_owned(), "Bearer one".to_owned());
+        headers.insert("authorization".to_owned(), "Bearer two".to_owned());
+        assert!(parse_request_headers(&headers).is_err());
+
+        headers.clear();
+        headers.insert(
+            "X-Large".to_owned(),
+            "x".repeat(MAX_REQUEST_HEADER_VALUE_BYTES + 1),
+        );
+        assert!(parse_request_headers(&headers).is_err());
+    }
+
+    #[tokio::test]
+    async fn sends_auth_headers_to_target_without_exposing_them_in_job_api() {
+        let authorized_calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = authorized_calls.clone();
+        let target = Router::new().route(
+            "/echo",
+            get(move |headers: HeaderMap| {
+                let handler_calls = handler_calls.clone();
+                async move {
+                    let authorized = headers
+                        .get("authorization")
+                        .is_some_and(|value| value == "Bearer test-secret")
+                        && headers
+                            .get("cookie")
+                            .is_some_and(|value| value == "session=private")
+                        && headers
+                            .get("x-lab-token")
+                            .is_some_and(|value| value == "lab-key");
+                    if authorized {
+                        handler_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    "target response"
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target_server =
+            tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+
+        let state = AppState::new();
+        let app = router(state.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/jobs")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "target_url": format!("http://{address}/echo"),
+                    "parameters": ["q"],
+                    "payload_categories": ["xss"],
+                    "headers": {
+                        "authorization": "Bearer test-secret",
+                        "cookie": "session=private",
+                        "x-lab-token": "lab-key"
+                    },
+                    "concurrency": 1,
+                    "authorization_confirmed": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = response_json(response).await;
+        assert!(!created.to_string().contains("test-secret"));
+        let job_id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+
+        let snapshot_response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let snapshot = response_json(snapshot_response).await;
+        assert!(!snapshot.to_string().contains("test-secret"));
+        assert!(snapshot.get("headers").is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if state.get_job_snapshot(job_id).await.is_some_and(|job| {
+                    matches!(job.status, JobStatus::Completed | JobStatus::Failed)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(authorized_calls.load(Ordering::SeqCst), 2);
+        let (_, remaining_headers) = state.get_job_execution_snapshot(job_id).await.unwrap();
+        assert!(remaining_headers.is_empty());
+        target_server.abort();
     }
 
     #[tokio::test]

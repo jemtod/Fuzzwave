@@ -39,6 +39,13 @@ input:not([type=checkbox]), textarea { margin-top: .4rem; }
 textarea { resize: vertical; }
 input[type=checkbox] { width: 19px; height: 19px; margin: 0; accent-color: #182b36; flex-shrink: 0; }
 .help { font-size: .76rem; color: #4d5b63; margin: .5rem 0 1.25rem; }
+.openapi-import { min-width: 0; border: 1px solid #c3c9c9; margin: 0 0 1.2rem; padding: .45rem .7rem; }
+.openapi-import summary { padding: .25rem 0; font-size: .82rem; font-weight: 600; }
+.openapi-fields { padding-top: .65rem; }
+.openapi-fields .help { margin-bottom: .8rem; }
+.openapi-fields input[type=file] { font-size: .78rem; }
+.openapi-fields select { margin-top: .4rem; }
+.openapi-import [role=status]:empty { display: none; }
 .categories { display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; margin: .8rem 0 1.3rem; }
 .categories legend { margin-bottom: .6rem; }
 .categories label { display: flex; align-items: center; gap: .7rem; border: 1px solid #62717a; padding: .75rem; min-height: 58px; border-radius: 3px; }

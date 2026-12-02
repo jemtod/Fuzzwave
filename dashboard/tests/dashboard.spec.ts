@@ -23,12 +23,12 @@ test('creates a real job, streams events, filters findings and restores after re
   await expect(page.locator('#finding-count')).toHaveText('4');
   expect(frames).toBeGreaterThan(0);
   await expect(page.getByLabel('Saya memiliki izin')).not.toBeChecked();
-  await page.locator('summary').first().click();
-  await expect(page.locator('details').first().locator('pre').first()).toContainText('fuzzwave-xss-marker');
+  await page.locator('#findings details summary').first().click();
+  await expect(page.locator('#findings details').first().locator('pre').first()).toContainText('fuzzwave-xss-marker');
   expect(await page.locator('pre').allTextContents()).toContain('<fuzzwave-xss-marker>');
   expect(await page.locator('fuzzwave-xss-marker').count()).toBe(0);
   await page.waitForTimeout(2200);
-  await expect(page.locator('details').first()).toHaveAttribute('open', '');
+  await expect(page.locator('#findings details').first()).toHaveAttribute('open', '');
   await page.getByLabel('Severity', { exact: true }).selectOption('high');
   await expect(page.locator('#empty-findings')).toHaveText('Tidak ada temuan dengan severity yang dipilih.');
   await page.getByLabel('Severity', { exact: true }).selectOption('medium');
@@ -51,6 +51,73 @@ test('creates a real job, streams events, filters findings and restores after re
   await page.setViewportSize({ width: info.project.name === 'mobile' ? 390 : 1440, height: 1000 });
   await page.screenshot({ path: test.info().outputPath('completed.png'), fullPage: true });
   expect(errors).toEqual([]);
+});
+
+test('imports OpenAPI GET query parameters and fills the selected target', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Engine terhubung', { exact: true })).toBeVisible();
+  await page.getByText('Isi dari OpenAPI JSON').click();
+  const specification = {
+    openapi: '3.1.0',
+    servers: [{ url: 'http://127.0.0.1:18081' }],
+    paths: {
+      '/echo': {
+        parameters: [{ name: 'q', in: 'query' }],
+        get: { summary: 'Echo query', parameters: [{ $ref: '#/components/parameters/Search' }] },
+        post: { parameters: [{ name: 'ignored', in: 'query' }] },
+      },
+      '/quiet': { get: { parameters: [{ name: 'filter', in: 'query' }] } },
+    },
+    components: { parameters: { Search: { name: 'search', in: 'query' } } },
+  };
+  await page.locator('#openapi-file').setInputFiles({
+    name: 'api.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(specification)),
+  });
+
+  const operation = page.getByLabel('Operasi GET dengan parameter query');
+  await expect(operation).toBeEnabled();
+  await expect(operation.locator('option')).toHaveCount(3);
+  await expect(operation.locator('option').nth(1)).toContainText('GET /echo — Echo query');
+  await expect(operation.locator('option').nth(2)).toContainText('GET /quiet');
+  await expect(page.getByLabel('URL target', { exact: true })).toHaveValue('http://127.0.0.1:18081/echo');
+  await expect(page.getByLabel('Parameter query', { exact: true })).toHaveValue('q, search');
+  await expect(page.locator('#budget')).toHaveText('4 / 500 request');
+
+  await page.getByLabel('Saya memiliki izin').check();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#finding-count')).toHaveText('4');
+});
+
+test('sends auth headers to the target and clears them from the dashboard after creation', async ({ page }) => {
+  await prepare(page, '/auth-echo');
+  await page.getByLabel('Header request (opsional)').fill('Authorization: Bearer e2e-token\nX-Lab-Token: test');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#finding-count')).toHaveText('4');
+  await expect(page.getByLabel('Header request (opsional)')).toHaveValue('');
+
+  const id = await page.locator('#active-id').textContent();
+  const snapshot = await page.evaluate(async jobId => {
+    const response = await fetch(`/api/jobs/${jobId}`);
+    return response.text();
+  }, id!);
+  expect(snapshot).not.toContain('e2e-token');
+  expect(snapshot).not.toContain('X-Lab-Token');
+});
+
+test('reports invalid OpenAPI files and malformed request headers accessibly', async ({ page }) => {
+  await prepare(page);
+  await page.getByText('Isi dari OpenAPI JSON').click();
+  await page.locator('#openapi-file').setInputFiles({
+    name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{invalid'),
+  });
+  await expect(page.locator('#openapi-status')).toHaveText('File bukan JSON yang valid.');
+
+  await page.getByLabel('Header request (opsional)').fill('Authorization Bearer missing-colon');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#form-error')).toContainText('harus berformat Nama: nilai');
+  await expect(page.locator('#active-job')).toBeHidden();
 });
 
 test('validates categories, duplicate parameters, request limit and explicit authorization', async ({ page }) => {
@@ -109,6 +176,8 @@ test('keeps keyboard focus visible and reflows at 200 percent text size', async 
   await page.keyboard.press('Enter');
   await page.locator('#target').focus();
   expect(await page.locator('#target').evaluate(node => getComputedStyle(node).outlineStyle)).not.toBe('none');
+  await page.keyboard.press('Tab');
+  await expect(page.getByText('Isi dari OpenAPI JSON')).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.locator('#parameters')).toBeFocused();
   await page.locator('html').evaluate(node => node.style.fontSize = '200%');

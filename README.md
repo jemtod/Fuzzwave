@@ -15,6 +15,8 @@ not confirmed vulnerabilities. Verify each finding manually.
 ## Features
 
 - Worker pool with configurable concurrency.
+- Import GET endpoints and query parameter names from OpenAPI 3.x JSON.
+- Optional per-job request headers for authenticated targets.
 - Payload catalogs for `xss`, `sqli`, `ssti`, and `path_traversal`.
 - Response checks for reflected payloads, error messages, and file content markers.
 - Dashboard for creating jobs, tracking progress, filtering severity, and inspecting evidence.
@@ -77,17 +79,26 @@ and the engine bind to loopback only.
 The dashboard currently uses Indonesian labels. The instructions below include
 those labels so you can identify the controls.
 
-1. Enter an authorized HTTP or HTTPS endpoint in **URL target** (target URL).
-2. Enter query parameter names in **Parameter query**, separated by commas or
+1. Enter an authorized HTTP or HTTPS endpoint in **URL target** (target URL),
+   or open **Isi dari OpenAPI JSON** to load an operation.
+2. For OpenAPI import, select a JSON OpenAPI 3.x file and a GET operation. The
+   file is parsed in the browser; only inline/local query parameter definitions
+   are imported. Replace any `{path_parameter}` value manually and check the
+   resulting target URL before starting the job.
+3. Enter query parameter names in **Parameter query**, separated by commas or
    newlines, such as `q, search`.
-3. Select payload categories and concurrency.
-4. Check the estimated request count and select the authorization checkbox.
-5. Select **Jalankan job** (run job).
-6. Watch the job status and progress in the results panel. Filter by severity
+4. Optionally add request headers one per line, such as `Authorization: Bearer …`
+   or `Cookie: session=…`. They are sent to the selected target for this job.
+5. Select payload categories and concurrency.
+6. Check the estimated request count and select the authorization checkbox.
+7. Select **Jalankan job** (run job).
+8. Watch the job status and progress in the results panel. Filter by severity
    and expand a finding to inspect its payload and evidence.
 
 The authorization checkbox resets after a job is successfully created.
-Payloads and evidence appear as text rather than rendered HTML.
+Request headers are cleared from the dashboard after job creation and from the
+engine after the job reaches a terminal state. They are not included in job
+snapshots. Payloads and evidence appear as text rather than rendered HTML.
 
 The dashboard stores the job ID in the URL fragment. Reloading the page reopens
 that job. To open another job, enter its UUID in **Buka job dengan ID** (open job
@@ -148,6 +159,9 @@ curl -X POST http://127.0.0.1:8080/jobs \
     "target_url": "http://127.0.0.1:3000/echo",
     "parameters": ["q"],
     "payload_categories": ["xss"],
+    "headers": {
+      "Authorization": "Bearer replace-with-your-token"
+    },
     "concurrency": 2,
     "authorization_confirmed": true
   }'
@@ -214,8 +228,11 @@ outbound WebSocket writes have a 5-second timeout.
 | Target redirects | Not followed |
 
 The API rejects duplicate categories, empty parameter names, non-HTTP(S) URLs,
-and requests that exceed the limits. The dashboard also rejects duplicate
-parameter names. Concurrency and rate limits apply per job, not across all jobs.
+invalid or restricted request headers, and requests that exceed the limits.
+Request headers are optional, limited to 32 entries and 16 KiB total, kept out
+of job snapshots, and cleared when the job finishes. The dashboard also rejects
+duplicate parameter names. Concurrency and rate limits apply per job, not
+across all jobs.
 When a response is truncated at the inspection limit, matching findings note
 that only the response prefix was inspected; patterns beyond the limit are not checked.
 
@@ -297,8 +314,8 @@ dashboard/
 - Jobs and findings are stored in memory and disappear when the engine stops.
 - Job cancellation, a complete job list, and persistent storage are not available.
 - Opening another job in the dashboard does not stop the previous job.
-- Request bodies, methods other than GET, target authentication headers, and
-  target login sessions are not supported.
+- Request bodies, methods other than GET, and target login sessions are not
+  supported.
 - Payloads are appended to the query; existing URL parameters are not replaced.
 - Detectors do not compare against a baseline response, so false positives and
   false negatives remain possible.

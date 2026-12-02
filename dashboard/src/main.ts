@@ -1,5 +1,6 @@
 import './style.css';
 import { createJob, getFindings, getJob, liveUrl } from './api';
+import { buildOperationTarget, parseOpenApiJson, type ImportedOperation } from './openapi';
 import type { Finding, Job, JobStatus, LiveEvent, PayloadCategory } from './types/schema';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -12,6 +13,10 @@ const fields = element<HTMLFieldSetElement>('job-fields');
 const start = element<HTMLButtonElement>('start-job');
 const target = element<HTMLInputElement>('target');
 const parameters = element<HTMLTextAreaElement>('parameters');
+const requestHeaders = element<HTMLTextAreaElement>('request-headers');
+const openApiFile = element<HTMLInputElement>('openapi-file');
+const openApiOperation = element<HTMLSelectElement>('openapi-operation');
+const openApiStatus = element<HTMLParagraphElement>('openapi-status');
 const concurrency = element<HTMLInputElement>('concurrency');
 const authorization = element<HTMLInputElement>('authorization');
 const filter = element<HTMLSelectElement>('severity');
@@ -30,6 +35,8 @@ let reconnect: ReturnType<typeof setTimeout> | undefined;
 let eventRefresh: ReturnType<typeof setTimeout> | undefined;
 let retryDelay = 1000;
 let busy = false;
+let importedOperations: ImportedOperation[] = [];
+let waitingForOpenApiBase = false;
 
 function message(id: string, text = '') {
   element(id).textContent = text;
@@ -47,6 +54,89 @@ function updateBudget() {
   element('budget').textContent = `${total} / 500 request`;
   element('budget').classList.toggle('over-budget', total > 500);
 }
+function parseRequestHeaders(): Record<string, string> {
+  const headers: Record<string, string> = Object.create(null) as Record<string, string>;
+  const seen = new Set<string>();
+  const restricted = new Set([
+    'connection', 'content-length', 'expect', 'host', 'keep-alive',
+    'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+  ]);
+  let totalBytes = 0;
+  const encoder = new TextEncoder();
+
+  for (const [index, rawLine] of requestHeaders.value.split(/\r?\n/).entries()) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const separator = line.indexOf(':');
+    if (separator <= 0) throw new Error(`Header baris ${index + 1} harus berformat Nama: nilai.`);
+    const name = line.slice(0, separator).trim();
+    const value = line.slice(separator + 1).trim();
+    const normalizedName = name.toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+      throw new Error(`Nama header pada baris ${index + 1} tidak valid.`);
+    }
+    if (restricted.has(normalizedName)) throw new Error(`Header ${name} tidak boleh diatur di sini.`);
+    if (seen.has(normalizedName)) throw new Error(`Header ${name} ditulis lebih dari sekali.`);
+    if (encoder.encode(value).length > 8 * 1024) throw new Error(`Nilai header pada baris ${index + 1} terlalu panjang.`);
+    seen.add(normalizedName);
+    headers[name] = value;
+    totalBytes += encoder.encode(name).length + encoder.encode(value).length;
+    if (totalBytes > 16 * 1024) throw new Error('Ukuran total header melebihi batas 16 KiB.');
+  }
+  if (seen.size > 32) throw new Error('Maksimum 32 header per job.');
+  return headers;
+}
+
+function applyImportedOperation() {
+  const operation = importedOperations.find(item => item.id === openApiOperation.value);
+  if (!operation) return;
+  try {
+    target.value = buildOperationTarget(operation, target.value);
+    parameters.value = operation.parameters.join(', ');
+    updateBudget();
+    waitingForOpenApiBase = false;
+    openApiStatus.textContent = operation.hasPathParameters
+      ? `URL dan ${operation.parameters.length} parameter query diisi. Ganti nilai path seperti {id} sebelum menjalankan job.`
+      : `URL dan ${operation.parameters.length} parameter query diisi dari file. Periksa scope target sebelum menjalankan job.`;
+  } catch (error) {
+    openApiStatus.textContent = error instanceof Error ? error.message : 'Operasi tidak dapat diterapkan.';
+    waitingForOpenApiBase = /URL base/i.test(openApiStatus.textContent);
+  }
+}
+
+openApiFile.addEventListener('change', async () => {
+  importedOperations = [];
+  waitingForOpenApiBase = false;
+  openApiOperation.replaceChildren(new Option('Memuat operasi…', ''));
+  openApiOperation.disabled = true;
+  openApiStatus.textContent = '';
+  const file = openApiFile.files?.[0];
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) {
+    openApiStatus.textContent = 'Ukuran file melebihi batas 2 MiB.';
+    openApiOperation.replaceChildren(new Option('File terlalu besar', ''));
+    return;
+  }
+  try {
+    importedOperations = parseOpenApiJson(await file.text());
+    openApiOperation.replaceChildren(new Option('Pilih operasi GET', ''));
+    for (const operation of importedOperations) {
+      const suffix = operation.summary ? ` — ${operation.summary}` : '';
+      const pathHint = operation.hasPathParameters ? ' (isi path param manual)' : '';
+      openApiOperation.add(new Option(`GET ${operation.path}${suffix}${pathHint}`, operation.id));
+    }
+    openApiOperation.disabled = false;
+    openApiOperation.value = importedOperations[0].id;
+    applyImportedOperation();
+  } catch (error) {
+    openApiOperation.replaceChildren(new Option('Tidak ada operasi yang dapat dipilih', ''));
+    openApiStatus.textContent = error instanceof Error ? error.message : 'File OpenAPI tidak dapat dibaca.';
+  }
+});
+openApiOperation.addEventListener('change', applyImportedOperation);
+target.addEventListener('change', () => {
+  if (waitingForOpenApiBase) applyImportedOperation();
+});
 form.addEventListener('input', updateBudget);
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -61,12 +151,16 @@ form.addEventListener('submit', async event => {
   if (!selected.length) { message('form-error', 'Pilih setidaknya satu kategori payload.'); return; }
   if (params.length * selected.length * 2 > 500) { message('form-error', 'Total request melebihi 500. Kurangi parameter atau kategori.'); return; }
   if (!authorization.checked) return;
+  let headers: Record<string, string>;
+  try { headers = parseRequestHeaders(); }
+  catch (error) { message('form-error', error instanceof Error ? error.message : 'Header request tidak valid.'); return; }
   fields.disabled = true;
   start.textContent = 'Membuat job…';
   try {
     const job = await createJob({ target_url: url.href, parameters: params, payload_categories: selected,
-      concurrency: Number(concurrency.value), authorization_confirmed: true });
+      headers, concurrency: Number(concurrency.value), authorization_confirmed: true });
     authorization.checked = false;
+    requestHeaders.value = '';
     openJob(job);
   } catch (error) { message('form-error', `${errorText(error)} Periksa engine sebelum mencoba ulang pembuatan job.`); }
   finally { fields.disabled = false; start.textContent = 'Jalankan job'; }

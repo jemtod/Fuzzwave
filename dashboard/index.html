@@ -25,9 +25,23 @@
               <label for="target">URL target</label>
               <input id="target" name="target" type="url" placeholder="http://127.0.0.1:3000/echo" required aria-describedby="target-help" />
               <p class="help" id="target-help">HTTP atau HTTPS. Hanya target dalam scope izin Anda.</p>
+              <details class="openapi-import">
+                <summary>Isi dari OpenAPI JSON</summary>
+                <div class="openapi-fields">
+                  <label for="openapi-file">File OpenAPI 3.x (JSON)</label>
+                  <input id="openapi-file" type="file" accept=".json,application/json" aria-describedby="openapi-help" />
+                  <p class="help" id="openapi-help">File diproses di browser. Impor hanya membaca operasi GET dan nama parameter query.</p>
+                  <label for="openapi-operation">Operasi GET dengan parameter query</label>
+                  <select id="openapi-operation" disabled><option value="">Pilih file OpenAPI terlebih dahulu</option></select>
+                  <p class="help" id="openapi-status" role="status" aria-live="polite"></p>
+                </div>
+              </details>
               <label for="parameters">Parameter query</label>
               <textarea id="parameters" name="parameters" rows="2" placeholder="q, search" required aria-describedby="parameters-help"></textarea>
               <p class="help" id="parameters-help">Pisahkan dengan koma atau baris baru. Maksimum 100 parameter.</p>
+              <label for="request-headers">Header request (opsional)</label>
+              <textarea id="request-headers" name="request-headers" rows="3" placeholder="Authorization: Bearer token&#10;Cookie: session=value" autocomplete="off" spellcheck="false" aria-describedby="request-headers-help"></textarea>
+              <p class="help" id="request-headers-help">Satu header per baris. Dikirim hanya ke target, tidak ditampilkan pada job, dan dihapus dari engine setelah job selesai.</p>
               <fieldset class="categories">
                 <legend>Kategori payload</legend>
                 <label><input type="checkbox" name="category" value="xss" checked /><span>XSS<small>Refleksi payload</small></span></label>

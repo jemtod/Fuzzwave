@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::{Client, Url};
+use reqwest::{header::HeaderMap, Client, Url};
 use tokio::{
     sync::{Mutex, Semaphore},
     task::JoinSet,
@@ -57,10 +57,11 @@ pub struct ResponseSnapshot {
     pub body_truncated: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Worker {
     client: Client,
     timeout: Duration,
+    request_headers: HeaderMap,
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +96,16 @@ impl Worker {
             .build()
             .map_err(WorkerError::ClientBuild)?;
 
-        Ok(Self { client, timeout })
+        Ok(Self {
+            client,
+            timeout,
+            request_headers: HeaderMap::new(),
+        })
+    }
+
+    pub fn with_headers(mut self, request_headers: HeaderMap) -> Self {
+        self.request_headers = request_headers;
+        self
     }
 
     /// Kirim satu GET request dengan payload pada parameter query job.
@@ -106,6 +116,7 @@ impl Worker {
         let response = match self
             .client
             .get(request_url)
+            .headers(self.request_headers.clone())
             .timeout(self.timeout)
             .send()
             .await
@@ -183,7 +194,7 @@ fn build_request_url(target_url: &str, parameter: &str, payload: &str) -> Result
 /// Jalankan seluruh kombinasi parameter dan payload dengan concurrency yang
 /// dibatasi semaphore. Setiap kombinasi menghasilkan request terpisah.
 pub async fn run_job(state: AppState, job_id: Uuid) {
-    let Some(scan_job) = state.get_job_snapshot(job_id).await else {
+    let Some((scan_job, request_headers)) = state.get_job_execution_snapshot(job_id).await else {
         return;
     };
 
@@ -196,8 +207,10 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
         return;
     }
 
-    let worker = match Worker::new(REQUEST_TIMEOUT) {
-        Ok(worker) => Arc::new(worker),
+    let worker = match Worker::new(REQUEST_TIMEOUT)
+        .map(|worker| Arc::new(worker.with_headers(request_headers)))
+    {
+        Ok(worker) => worker,
         Err(_) => {
             state.publish_failed(job_id).await;
             return;
@@ -261,6 +274,7 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
             .await;
     }
 
+    drop(worker);
     if had_error {
         state.publish_failed(job_id).await;
     } else {

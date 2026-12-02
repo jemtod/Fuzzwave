@@ -6,6 +6,8 @@
 // Kontrak ini disiapkan sebelum route memakai seluruh tipe pada tahap pertama.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -85,6 +87,8 @@ pub struct CreateJobRequest {
     pub target_url: String,
     pub parameters: Vec<String>,
     pub payload_categories: Vec<PayloadCategory>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub concurrency: u16,
     #[serde(default)]
