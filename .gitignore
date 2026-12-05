@@ -1,4 +1,6 @@
 /engine/target/
+/engine/data/jobs.json
+/engine/data/jobs.json.tmp
 /dashboard/node_modules/
 /dashboard/dist/
 /dashboard/test-results/

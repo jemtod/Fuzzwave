@@ -1,7 +1,8 @@
 # Fuzzwave
 
 Fuzzwave is a local HTTP parameter testing tool. Its Rust engine sends payloads
-through query parameters, inspects responses, and records potential findings.
+through query parameters or JSON bodies, inspects responses, and records
+potential findings.
 The dashboard displays progress and evidence through REST API snapshots and
 WebSocket events.
 
@@ -16,12 +17,14 @@ not confirmed vulnerabilities. Verify each finding manually.
 
 - Worker pool with configurable concurrency.
 - Import GET endpoints and query parameter names from OpenAPI 3.x JSON.
+- GET, POST, PUT, PATCH, and DELETE requests with query or JSON body injection.
+- Optional baseline requests to filter indications already present in normal responses.
 - Optional per-job request headers for authenticated targets.
 - Payload catalogs for `xss`, `sqli`, `ssti`, and `path_traversal`.
 - Response checks for reflected payloads, error messages, and file content markers.
 - Dashboard for creating jobs, tracking progress, filtering severity, and inspecting evidence.
 - Live WebSocket updates with REST snapshot fallback.
-- Reopen jobs by UUID while the same engine instance is running.
+- Persistent job history, job cancellation, and JSON result exports.
 - Automated tests using local HTTP test servers.
 
 ### Detection categories
@@ -87,12 +90,18 @@ those labels so you can identify the controls.
    resulting target URL before starting the job.
 3. Enter query parameter names in **Parameter query**, separated by commas or
    newlines, such as `q, search`.
-4. Optionally add request headers one per line, such as `Authorization: Bearer …`
+4. Select the HTTP method and whether the payload goes into the query or a JSON
+   body. JSON body injection replaces a top-level field matching the parameter
+   name. Query injection replaces a same-named value and preserves other keys.
+5. Keep baseline comparison enabled to send one control request per parameter.
+   It suppresses a finding when the same detector indication also appears in
+   that parameter's baseline response.
+6. Optionally add request headers one per line, such as `Authorization: Bearer …`
    or `Cookie: session=…`. They are sent to the selected target for this job.
-5. Select payload categories and concurrency.
-6. Check the estimated request count and select the authorization checkbox.
-7. Select **Jalankan job** (run job).
-8. Watch the job status and progress in the results panel. Filter by severity
+7. Select payload categories and concurrency.
+8. Check the estimated request count and select the authorization checkbox.
+9. Select **Jalankan job** (run job).
+10. Watch the job status and progress in the results panel. Filter by severity
    and expand a finding to inspect its payload and evidence.
 
 The authorization checkbox resets after a job is successfully created.
@@ -101,8 +110,9 @@ engine after the job reaches a terminal state. They are not included in job
 snapshots. Payloads and evidence appear as text rather than rendered HTML.
 
 The dashboard stores the job ID in the URL fragment. Reloading the page reopens
-that job. To open another job, enter its UUID in **Buka job dengan ID** (open job
-by ID). This works only while the same engine instance is running.
+that job. Use the job history to reopen stored jobs, **Batalkan job** to stop a
+running job, and **Ekspor JSON** to download its snapshot and findings. You can
+also enter a UUID in **Buka job dengan ID** (open job by ID).
 
 WebSocket events trigger snapshot updates. The dashboard also fetches REST
 snapshots every 2 seconds while a job is running. If the live connection drops,
@@ -145,9 +155,13 @@ mean JavaScript has executed.
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Check the engine; returns the text `ok`. |
+| `GET` | `/capabilities` | Read payload counts and engine limits. |
+| `GET` | `/jobs` | List stored jobs, newest first. |
 | `POST` | `/jobs` | Create and automatically start a job. |
-| `GET` | `/jobs/{id}` | Read job configuration, status, and progress. |
+| `GET` | `/jobs/{id}` | Read job configuration, status, progress, and failure summaries. |
+| `DELETE` | `/jobs/{id}` | Request cancellation of a running job. |
 | `GET` | `/jobs/{id}/findings` | Read the array of stored findings. |
+| `GET` | `/jobs/{id}/export` | Export a job and its findings as JSON. |
 | WebSocket | `/jobs/{id}/live` | Subscribe to events for a running job. |
 
 Create a job for the local lab above:
@@ -163,6 +177,9 @@ curl -X POST http://127.0.0.1:8080/jobs \
       "Authorization": "Bearer replace-with-your-token"
     },
     "concurrency": 2,
+    "request_method": "get",
+    "injection_location": "query",
+    "baseline_enabled": true,
     "authorization_confirmed": true
   }'
 ```
@@ -177,15 +194,33 @@ curl "http://127.0.0.1:8080/jobs/$JOB_ID"
 curl "http://127.0.0.1:8080/jobs/$JOB_ID/findings"
 ```
 
-Job status is `pending`, `running`, `completed`, or `failed`.
-`progress.total_payloads` counts all parameter and payload combinations.
+Job status is `pending`, `running`, `completed`, `failed`, or `cancelled`.
+`progress.total_payloads` counts baseline and payload requests.
 `progress.sent` counts request units that have finished processing, including
-failed requests. `progress.findings_count` counts stored findings.
+failed requests. `progress.findings_count` counts stored findings, and
+`progress.failed_count` counts failed requests.
 
 If one or more requests fail, the final job status becomes `failed`. Other
 requests continue processing, and collected findings remain available. An HTTP
 error status returned by the target is not automatically a transport failure;
 the detector still inspects the response body.
+
+Set `injection_location` to `json_body` and provide an optional `json_body`
+object to inject into a JSON request. The tested parameter replaces a matching
+top-level field. JSON bodies are limited to 16 KiB. Query injection replaces
+existing values for the tested key. `baseline_enabled` adds one request per
+parameter and defaults to `false` for API clients that omit it.
+
+The engine persists jobs and findings to `data/jobs.json` by default. Set
+`FUZZWAVE_DATA_PATH` to choose another file. Request headers and JSON bodies are
+not stored. Up to 1000 jobs are retained; when the limit is reached, the oldest
+terminal jobs are removed to make room. An interrupted job is marked failed
+with an `engine_restarted` failure record when the engine starts again.
+
+The `/capabilities` response reports category payload counts and limits. A
+single global scheduler runs at most 4 jobs and permits at most 10 active
+requests, dispatching requests at least 100 ms apart across all jobs. Per-job
+concurrency and pacing still apply.
 
 ### WebSocket events
 
@@ -216,25 +251,38 @@ outbound WebSocket writes have a 5-second timeout.
 
 | Setting | Current value |
 | --- | --- |
-| Target request method | `GET`, with the payload appended as a query parameter |
+| Target request method | `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` |
+| Injection location | Query parameter or top-level field in a JSON object |
+| Maximum JSON body | 16 KiB |
 | Default concurrency | 5; an API value of `0` also selects the default |
 | Maximum concurrency | 50 per job |
 | Timeout | 5 seconds per request |
 | Response body inspected | First 1 MiB per request |
 | Dispatch interval | At least 100 ms between request turns within a job |
 | Maximum parameters | 100 per job |
-| Maximum requests | 500 per job |
-| Payload catalog | 2 payloads per category |
+| Maximum requests | 500 per job, including baseline requests |
+| Payload catalog | Counts reported by `/capabilities` |
 | Target redirects | Not followed |
+| Global request scheduling | At most 4 active jobs and 10 active requests; one dispatch every 100 ms |
+| Stored job history | Up to 1000 jobs |
 
 The API rejects duplicate categories, empty parameter names, non-HTTP(S) URLs,
 invalid or restricted request headers, and requests that exceed the limits.
 Request headers are optional, limited to 32 entries and 16 KiB total, kept out
 of job snapshots, and cleared when the job finishes. The dashboard also rejects
-duplicate parameter names. Concurrency and rate limits apply per job, not
-across all jobs.
+duplicate parameter names. Query injection replaces existing values for the
+tested key. JSON injection requires an object and changes only a top-level key.
+Global and per-job concurrency and pacing limits apply together. Jobs beyond
+the four active slots remain pending and can still be cancelled.
 When a response is truncated at the inspection limit, matching findings note
 that only the response prefix was inspected; patterns beyond the limit are not checked.
+
+To restrict jobs to approved hostnames, set `FUZZWAVE_ALLOWED_HOSTS` to a
+comma-separated list such as `lab.example,api.lab.example`. Target hostnames
+outside the exact list are rejected. Binding to a non-loopback address also
+requires this setting. It checks hostnames, not resolved IP ranges. The API has
+no user authentication, so do not expose the engine or dashboard directly to
+the public network.
 
 To change the engine address:
 
@@ -311,14 +359,12 @@ dashboard/
 
 ## Current limitations
 
-- Jobs and findings are stored in memory and disappear when the engine stops.
-- Job cancellation, a complete job list, and persistent storage are not available.
-- Opening another job in the dashboard does not stop the previous job.
-- Request bodies, methods other than GET, and target login sessions are not
-  supported.
-- Payloads are appended to the query; existing URL parameters are not replaced.
-- Detectors do not compare against a baseline response, so false positives and
-  false negatives remain possible.
+- Login sessions and non-JSON request bodies are not supported.
+- JSON injection addresses only top-level fields.
+- Baseline comparison filters matching detector indications; it does not
+  perform a complete response diff or eliminate all false positives.
+- Job history is stored in a local JSON file without encryption or multi-user
+  access controls.
 - The API does not have user authentication. Keep the loopback bind address;
   do not expose the engine or dashboard directly to the public network.
 

@@ -12,14 +12,14 @@ test('creates a real job, streams events, filters findings and restores after re
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await prepare(page);
-  await expect(page.locator('#budget')).toHaveText('4 / 500 request');
+  await expect(page.locator('#budget')).toHaveText('6 / 500 request');
   let frames = 0;
   page.on('websocket', ws => {
     if (ws.url().includes('/live')) ws.on('framereceived', () => frames++);
   });
   await page.getByRole('button', { name: 'Jalankan job' }).click();
   await expect(page.locator('#job-status')).toHaveText('Selesai');
-  await expect(page.locator('#progress-text')).toHaveText('4 / 4');
+  await expect(page.locator('#progress-text')).toHaveText('6 / 6');
   await expect(page.locator('#finding-count')).toHaveText('4');
   expect(frames).toBeGreaterThan(0);
   await expect(page.getByLabel('Saya memiliki izin')).not.toBeChecked();
@@ -42,7 +42,10 @@ test('creates a real job, streams events, filters findings and restores after re
   await page.reload();
   await expect(page.locator('#finding-count')).toHaveText('4');
   await expect(page.locator('#active-id')).toHaveText(id!);
-  await page.getByRole('button', { name: 'Buka job' }).click();
+  await expect(page.locator('#job-history')).toContainText('Selesai');
+  await page.getByRole('button', { name: /Buka job .*status Selesai/ }).first().click();
+  await expect(page.locator('#active-id')).toHaveText(id!);
+  await page.getByRole('button', { name: 'Buka job', exact: true }).click();
   await expect(page.locator('#job-status')).toHaveText('Selesai');
   for (const width of [320, 640, 850, 1280]) {
     await page.setViewportSize({ width, height: 900 });
@@ -77,11 +80,11 @@ test('imports OpenAPI GET query parameters and fills the selected target', async
   const operation = page.getByLabel('Operasi GET dengan parameter query');
   await expect(operation).toBeEnabled();
   await expect(operation.locator('option')).toHaveCount(3);
-  await expect(operation.locator('option').nth(1)).toContainText('GET /echo — Echo query');
+  await expect(operation.locator('option').nth(1)).toContainText('GET /echo · Echo query');
   await expect(operation.locator('option').nth(2)).toContainText('GET /quiet');
   await expect(page.getByLabel('URL target', { exact: true })).toHaveValue('http://127.0.0.1:18081/echo');
   await expect(page.getByLabel('Parameter query', { exact: true })).toHaveValue('q, search');
-  await expect(page.locator('#budget')).toHaveText('4 / 500 request');
+  await expect(page.locator('#budget')).toHaveText('6 / 500 request');
 
   await page.getByLabel('Saya memiliki izin').check();
   await page.getByRole('button', { name: 'Jalankan job' }).click();
@@ -106,6 +109,67 @@ test('sends auth headers to the target and clears them from the dashboard after 
   expect(snapshot).not.toContain('X-Lab-Token');
 });
 
+test('uses a non-GET method with JSON body injection and exports results', async ({ page }) => {
+  await prepare(page, '/echo-json');
+  await page.getByLabel('Metode HTTP').selectOption('post');
+  await page.getByLabel('Lokasi payload').selectOption('json_body');
+  await expect(page.locator('#json-body-field')).toBeVisible();
+  await page.getByLabel('Body JSON awal (opsional)').fill('{"q":"original","keep":true}');
+  await page.locator('#parameters').fill('q');
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#progress-text')).toHaveText('3 / 3');
+  await expect(page.locator('#finding-count')).toHaveText('2');
+  await expect(page.locator('#job-method')).toContainText('POST · JSON body');
+
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Ekspor JSON' }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toMatch(/^fuzzwave-[0-9a-f-]+\.json$/);
+  const id = await page.locator('#active-id').textContent();
+  const exported = await page.evaluate(async jobId => {
+    const response = await fetch(`/api/jobs/${jobId}/export`);
+    return response.json();
+  }, id!);
+  expect(exported.job.request_method).toBe('post');
+  expect(exported.job.injection_location).toBe('json_body');
+  expect(exported.findings).toHaveLength(2);
+});
+
+test('replaces an existing query parameter and can disable the baseline request', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Engine terhubung', { exact: true })).toBeVisible();
+  await page.request.get('http://127.0.0.1:18081/clear-observed');
+  await page.getByLabel('URL target', { exact: true }).fill('http://127.0.0.1:18081/replace-test?q=original');
+  await page.getByLabel('Parameter query', { exact: true }).fill('q');
+  await page.getByLabel('Kirim request baseline tanpa payload untuk membandingkan respons.').uncheck();
+  await expect(page.locator('#budget')).toHaveText('2 / 500 request');
+  await page.getByLabel('Saya memiliki izin').check();
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Selesai');
+  await expect(page.locator('#progress-text')).toHaveText('2 / 2');
+  const observedResponse = await page.request.get('http://127.0.0.1:18081/observed');
+  const requests = await observedResponse.json();
+  expect(requests).toHaveLength(2);
+  for (const request of requests) {
+    const url = new URL(request.url, 'http://127.0.0.1:18081');
+    expect(url.searchParams.getAll('q')).toHaveLength(1);
+    expect(url.searchParams.get('q')).not.toBe('original');
+  }
+});
+
+test('cancels a running job and stores its terminal state in history', async ({ page }) => {
+  await prepare(page, '/slow');
+  await page.locator('#parameters').fill(Array.from({ length: 20 }, (_, index) => `q${index}`).join(','));
+  await page.getByRole('button', { name: 'Jalankan job' }).click();
+  await expect(page.getByRole('button', { name: 'Batalkan job' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Batalkan job' }).click();
+  await expect(page.locator('#job-status')).toHaveText('Dibatalkan', { timeout: 10000 });
+  await expect(page.locator('#cancel-job')).toBeDisabled();
+  await expect(page.locator('#job-summary')).toContainText('Job dibatalkan');
+  await expect(page.locator('#job-history')).toContainText('Dibatalkan');
+});
+
 test('reports invalid OpenAPI files and malformed request headers accessibly', async ({ page }) => {
   await prepare(page);
   await page.getByText('Isi dari OpenAPI JSON').click();
@@ -126,10 +190,10 @@ test('validates categories, duplicate parameters, request limit and explicit aut
   await page.getByRole('button', { name: 'Jalankan job' }).click();
   await expect(page.locator('#form-error')).toContainText('Pilih setidaknya');
   for (const name of ['XSS', 'SQL injection', 'SSTI', 'Path traversal']) await page.getByLabel(name, { exact: false }).check();
-  await page.locator('#parameters').fill(Array.from({ length: 63 }, (_, i) => `q${i}`).join(','));
+  await page.locator('#parameters').fill(Array.from({ length: 56 }, (_, i) => `q${i}`).join(','));
   await expect(page.locator('#budget')).toHaveText('504 / 500 request');
   await page.getByRole('button', { name: 'Jalankan job' }).click();
-  await expect(page.locator('#form-error')).toContainText('melebihi 500');
+  await expect(page.locator('#form-error')).toContainText('melebihi batas 500');
   await page.locator('#parameters').fill('q,q');
   await page.getByRole('button', { name: 'Jalankan job' }).click();
   await expect(page.locator('#form-error')).toContainText('duplikat');
@@ -160,12 +224,12 @@ test('shows empty results, failed jobs, invalid and missing job IDs', async ({ p
   await page.getByLabel('Saya memiliki izin').check();
   await page.getByRole('button', { name: 'Jalankan job' }).click();
   await expect(page.locator('#job-status')).toHaveText('Gagal');
-  await expect(page.locator('#job-summary')).toContainText('kegagalan request');
+  await expect(page.locator('#job-summary')).toContainText('request gagal');
   await page.locator('#job-id').fill('invalid');
-  await page.getByRole('button', { name: 'Buka job' }).click();
+  await page.getByRole('button', { name: 'Buka job', exact: true }).click();
   await expect(page.locator('#resume-error')).toContainText('format UUID');
   await page.locator('#job-id').fill('00000000-0000-0000-0000-000000000000');
-  await page.getByRole('button', { name: 'Buka job' }).click();
+  await page.getByRole('button', { name: 'Buka job', exact: true }).click();
   await expect(page.locator('#resume-error')).toContainText('job tidak ditemukan');
 });
 

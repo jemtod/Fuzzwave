@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Debug)]
 struct Config {
     bind_addr: SocketAddr,
+    allowed_hosts: Vec<String>,
 }
 
 impl Config {
@@ -36,11 +37,27 @@ impl Config {
             }
         }
 
-        let bind_addr = bind_value
+        let bind_addr: SocketAddr = bind_value
             .parse()
             .map_err(|error| format!("alamat bind tidak valid ({bind_value}): {error}"))?;
 
-        Ok(Self { bind_addr })
+        let allowed_hosts = env::var("FUZZWAVE_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        if !bind_addr.ip().is_loopback() && allowed_hosts.is_empty() {
+            return Err(
+                "bind address di luar loopback memerlukan FUZZWAVE_ALLOWED_HOSTS".to_owned(),
+            );
+        }
+
+        Ok(Self {
+            bind_addr,
+            allowed_hosts,
+        })
     }
 }
 
@@ -57,6 +74,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "fuzzwave-engine listening on http://{}",
         listener.local_addr()?
     );
+    if !config.allowed_hosts.is_empty() {
+        println!(
+            "Target scope dibatasi ke: {}",
+            config.allowed_hosts.join(", ")
+        );
+    }
     println!("REST /jobs dan WebSocket /jobs/{{id}}/live aktif.");
 
     axum::serve(listener, api::router()).await?;

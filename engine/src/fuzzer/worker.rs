@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -15,7 +16,10 @@ use crate::{
     api::routes::AppState,
     detector::{error_based, path_traversal, reflection, Detection},
     fuzzer::{job::Job, payloads},
-    types::{Finding, JobStatus, PayloadCategory, ProgressUpdate},
+    types::{
+        Finding, InjectionLocation, JobStatus, PayloadCategory, ProgressUpdate, RequestMethod,
+        RequestPhase,
+    },
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,6 +32,18 @@ pub enum WorkerError {
     InvalidUrl(String),
     ClientBuild(reqwest::Error),
     Request(reqwest::Error),
+}
+
+impl WorkerError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "invalid_url",
+            Self::ClientBuild(_) => "client_error",
+            Self::Request(error) if error.is_timeout() => "timeout",
+            Self::Request(error) if error.is_connect() => "connection_failed",
+            Self::Request(_) => "request_failed",
+        }
+    }
 }
 
 impl fmt::Display for WorkerError {
@@ -62,6 +78,9 @@ pub struct Worker {
     client: Client,
     timeout: Duration,
     request_headers: HeaderMap,
+    request_method: RequestMethod,
+    injection_location: InjectionLocation,
+    json_body: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +119,9 @@ impl Worker {
             client,
             timeout,
             request_headers: HeaderMap::new(),
+            request_method: RequestMethod::Get,
+            injection_location: InjectionLocation::Query,
+            json_body: None,
         })
     }
 
@@ -108,23 +130,30 @@ impl Worker {
         self
     }
 
-    /// Kirim satu GET request dengan payload pada parameter query job.
-    pub async fn execute(&self, job: &mut Job) -> Result<ResponseSnapshot, WorkerError> {
-        let request_url = build_request_url(&job.target_url, &job.parameter, &job.payload)?;
-        job.status = JobStatus::Running;
+    pub fn with_request_shape(
+        mut self,
+        request_method: RequestMethod,
+        injection_location: InjectionLocation,
+        json_body: Option<serde_json::Value>,
+    ) -> Self {
+        self.request_method = request_method;
+        self.injection_location = injection_location;
+        self.json_body = json_body;
+        self
+    }
 
+    /// Kirim satu request sesuai metode dan lokasi injeksi yang dipilih.
+    pub async fn execute(&self, job: &mut Job) -> Result<ResponseSnapshot, WorkerError> {
+        Url::parse(&job.target_url).map_err(|error| WorkerError::InvalidUrl(error.to_string()))?;
+        job.status = JobStatus::Running;
         let response = match self
-            .client
-            .get(request_url)
-            .headers(self.request_headers.clone())
-            .timeout(self.timeout)
-            .send()
+            .send(&job.target_url, &job.parameter, Some(&job.payload))
             .await
         {
             Ok(response) => response,
             Err(error) => {
                 job.status = JobStatus::Failed;
-                return Err(WorkerError::Request(error));
+                return Err(error);
             }
         };
 
@@ -145,6 +174,87 @@ impl Worker {
             body,
             body_truncated,
         })
+    }
+
+    pub async fn execute_baseline(
+        &self,
+        target_url: &str,
+        parameter: &str,
+    ) -> Result<ResponseSnapshot, WorkerError> {
+        let response = self.send(target_url, parameter, None).await?;
+        let status_code = response.status().as_u16();
+        let final_url = response.url().to_string();
+        let (body, body_truncated) = read_limited_body(response)
+            .await
+            .map_err(WorkerError::Request)?;
+        Ok(ResponseSnapshot {
+            final_url,
+            status_code,
+            body,
+            body_truncated,
+        })
+    }
+
+    async fn send(
+        &self,
+        target_url: &str,
+        parameter: &str,
+        payload: Option<&str>,
+    ) -> Result<reqwest::Response, WorkerError> {
+        let mut request_url =
+            Url::parse(target_url).map_err(|error| WorkerError::InvalidUrl(error.to_string()))?;
+        let method = match self.request_method {
+            RequestMethod::Get => reqwest::Method::GET,
+            RequestMethod::Post => reqwest::Method::POST,
+            RequestMethod::Put => reqwest::Method::PUT,
+            RequestMethod::Patch => reqwest::Method::PATCH,
+            RequestMethod::Delete => reqwest::Method::DELETE,
+        };
+        let mut request = self
+            .client
+            .request(method.clone(), request_url.clone())
+            .headers(self.request_headers.clone())
+            .timeout(self.timeout);
+
+        match self.injection_location {
+            InjectionLocation::Query => {
+                if let Some(payload) = payload {
+                    let existing = request_url
+                        .query_pairs()
+                        .filter(|(name, _)| name != parameter)
+                        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                        .collect::<Vec<_>>();
+                    request_url.set_query(None);
+                    {
+                        let mut query = request_url.query_pairs_mut();
+                        for (name, value) in existing {
+                            query.append_pair(&name, &value);
+                        }
+                        query.append_pair(parameter, payload);
+                    }
+                    request = self
+                        .client
+                        .request(method.clone(), request_url)
+                        .headers(self.request_headers.clone())
+                        .timeout(self.timeout);
+                }
+            }
+            InjectionLocation::JsonBody => {
+                let mut body = self
+                    .json_body
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let (Some(payload), Some(object)) = (payload, body.as_object_mut()) {
+                    object.insert(
+                        parameter.to_owned(),
+                        serde_json::Value::String(payload.to_owned()),
+                    );
+                }
+                request = request.json(&body);
+            }
+        }
+
+        request.send().await.map_err(WorkerError::Request)
     }
 }
 
@@ -184,34 +294,60 @@ async fn read_limited_body(
     Ok((body, body_truncated))
 }
 
-fn build_request_url(target_url: &str, parameter: &str, payload: &str) -> Result<Url, WorkerError> {
-    let mut url =
-        Url::parse(target_url).map_err(|error| WorkerError::InvalidUrl(error.to_string()))?;
-    url.query_pairs_mut().append_pair(parameter, payload);
-    Ok(url)
-}
-
 /// Jalankan seluruh kombinasi parameter dan payload dengan concurrency yang
 /// dibatasi semaphore. Setiap kombinasi menghasilkan request terpisah.
 pub async fn run_job(state: AppState, job_id: Uuid) {
-    let Some((scan_job, request_headers)) = state.get_job_execution_snapshot(job_id).await else {
+    let Some((scan_job, request_headers, json_body, mut cancellation)) =
+        state.get_job_execution_snapshot(job_id).await
+    else {
         return;
     };
 
-    let total_requests = scan_job
+    if *cancellation.borrow() {
+        state.publish_cancelled(job_id).await;
+        return;
+    }
+    let _job_permit = tokio::select! {
+        _ = cancellation.changed() => {
+            state.publish_cancelled(job_id).await;
+            return;
+        }
+        permit = state.acquire_global_job() => permit,
+    };
+
+    let payload_requests = scan_job
         .parameters
         .len()
         .saturating_mul(payloads::count_for(&scan_job.payload_categories));
+    let total_requests = payload_requests
+        + if scan_job.baseline_enabled {
+            scan_job.parameters.len()
+        } else {
+            0
+        };
     if total_requests == 0 || total_requests > MAX_TOTAL_REQUESTS {
         state.publish_failed(job_id).await;
         return;
     }
 
-    let worker = match Worker::new(REQUEST_TIMEOUT)
-        .map(|worker| Arc::new(worker.with_headers(request_headers)))
-    {
+    let worker = match Worker::new(REQUEST_TIMEOUT).map(|worker| {
+        Arc::new(worker.with_headers(request_headers).with_request_shape(
+            scan_job.request_method,
+            scan_job.injection_location,
+            json_body,
+        ))
+    }) {
         Ok(worker) => worker,
         Err(_) => {
+            state
+                .record_request_failure(
+                    job_id,
+                    RequestPhase::Payload,
+                    scan_job.parameters.first().cloned().unwrap_or_default(),
+                    None,
+                    "client_error",
+                )
+                .await;
             state.publish_failed(job_id).await;
             return;
         }
@@ -219,6 +355,10 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
     let semaphore = Arc::new(Semaphore::new(scan_job.concurrency.max(1) as usize));
     let request_gate = RequestGate::new(REQUEST_INTERVAL);
     state.mark_running(job_id).await;
+    if *cancellation.borrow() {
+        state.publish_cancelled(job_id).await;
+        return;
+    }
     state
         .publish_progress(
             job_id,
@@ -228,6 +368,66 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
             },
         )
         .await;
+
+    let mut sent = 0_u64;
+    let mut had_error = false;
+    let mut baselines = HashMap::new();
+    if scan_job.baseline_enabled {
+        for parameter in &scan_job.parameters {
+            if *cancellation.borrow() {
+                state.publish_cancelled(job_id).await;
+                return;
+            }
+            let permit = tokio::select! {
+                changed = cancellation.changed() => {
+                    if changed.is_ok() && *cancellation.borrow() {
+                        state.publish_cancelled(job_id).await;
+                        return;
+                    }
+                    continue;
+                }
+                permit = state.acquire_global_request() => permit,
+            };
+            let _permit = permit;
+            let request = tokio::select! {
+                changed = cancellation.changed() => {
+                    if changed.is_ok() && *cancellation.borrow() {
+                        state.publish_cancelled(job_id).await;
+                        return;
+                    }
+                    continue;
+                }
+                response = worker.execute_baseline(&scan_job.target_url, parameter) => response,
+            };
+            sent += 1;
+            match request {
+                Ok(response) => {
+                    baselines.insert(parameter.clone(), Arc::new(response.body));
+                }
+                Err(error) => {
+                    had_error = true;
+                    state
+                        .record_request_failure(
+                            job_id,
+                            RequestPhase::Baseline,
+                            parameter.clone(),
+                            None,
+                            error.kind(),
+                        )
+                        .await;
+                }
+            }
+            state
+                .publish_progress(
+                    job_id,
+                    ProgressUpdate {
+                        sent,
+                        total: total_requests as u64,
+                    },
+                )
+                .await;
+        }
+    }
 
     let mut tasks = JoinSet::new();
     for parameter in &scan_job.parameters {
@@ -240,40 +440,95 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
                 let parameter = parameter.clone();
                 let payload = (*payload).to_owned();
                 let category = *category;
+                let baseline = baselines.get(&parameter).cloned();
+                let state = state.clone();
+                let mut cancellation = cancellation.clone();
                 tasks.spawn(async move {
                     let _permit = semaphore
                         .acquire_owned()
                         .await
                         .expect("semaphore stays open");
+                    if *cancellation.borrow() {
+                        return TaskResult::Cancelled;
+                    }
+                    let _global_permit = tokio::select! {
+                        _ = cancellation.changed() => return TaskResult::Cancelled,
+                        permit = state.acquire_global_request() => permit,
+                    };
                     request_gate.wait_turn().await;
-                    execute_one(worker, target_url, parameter, payload, category).await
+                    tokio::select! {
+                        _ = cancellation.changed() => TaskResult::Cancelled,
+                        result = execute_one(worker, target_url, parameter, payload, category, baseline) => {
+                            match result {
+                                Ok(finding) => TaskResult::Result(finding),
+                                Err(error) => TaskResult::Failure(error),
+                            }
+                        }
+                    }
                 });
             }
         }
     }
 
-    let mut sent = 0_u64;
-    let mut had_error = false;
-    while let Some(result) = tasks.join_next().await {
-        sent += 1;
-        match result {
-            Ok(Ok(Some(finding))) => {
-                state.publish_finding(job_id, finding).await;
+    loop {
+        tokio::select! {
+            changed = cancellation.changed() => {
+                if changed.is_ok() && *cancellation.borrow() {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    state.publish_cancelled(job_id).await;
+                    return;
+                }
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(_)) | Err(_) => had_error = true,
+            result = tasks.join_next() => {
+                let Some(result) = result else { break; };
+                sent += 1;
+                match result {
+                    Ok(TaskResult::Result(Some(finding))) => {
+                        state.publish_finding(job_id, finding).await;
+                    }
+                    Ok(TaskResult::Result(None)) => {}
+                    Ok(TaskResult::Failure(error)) => {
+                        had_error = true;
+                        // The task result includes the request identity below, avoiding payload or URL disclosure.
+                        state.record_request_failure(
+                            job_id,
+                            RequestPhase::Payload,
+                            error.parameter,
+                            Some(error.category),
+                            error.kind.kind(),
+                        ).await;
+                    }
+                    Ok(TaskResult::Cancelled) => {}
+                    Err(error) if error.is_cancelled() && *cancellation.borrow() => {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        state.publish_cancelled(job_id).await;
+                        return;
+                    }
+                    Err(_) => {
+                        had_error = true;
+                        state.record_request_failure(
+                            job_id,
+                            RequestPhase::Payload,
+                            String::new(),
+                            None,
+                            "worker_panicked",
+                        ).await;
+                    }
+                }
+                state.publish_progress(
+                    job_id,
+                    ProgressUpdate { sent, total: total_requests as u64 },
+                ).await;
+            }
         }
-        state
-            .publish_progress(
-                job_id,
-                ProgressUpdate {
-                    sent,
-                    total: total_requests as u64,
-                },
-            )
-            .await;
     }
 
+    if *cancellation.borrow() {
+        state.publish_cancelled(job_id).await;
+        return;
+    }
     drop(worker);
     if had_error {
         state.publish_failed(job_id).await;
@@ -282,16 +537,45 @@ pub async fn run_job(state: AppState, job_id: Uuid) {
     }
 }
 
+enum TaskResult {
+    Result(Option<Finding>),
+    Failure(TaskFailure),
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct TaskFailure {
+    parameter: String,
+    category: PayloadCategory,
+    kind: WorkerError,
+}
+
 async fn execute_one(
     worker: Arc<Worker>,
     target_url: String,
     parameter: String,
     payload: String,
     category: PayloadCategory,
-) -> Result<Option<Finding>, WorkerError> {
+    baseline: Option<Arc<String>>,
+) -> Result<Option<Finding>, TaskFailure> {
     let mut unit = Job::new(&target_url, &parameter, category, &payload);
-    let response = worker.execute(&mut unit).await?;
+    let response = worker
+        .execute(&mut unit)
+        .await
+        .map_err(|kind| TaskFailure {
+            parameter: parameter.clone(),
+            category,
+            kind,
+        })?;
     let mut detection = detect(category, &payload, &response.body);
+    if let (Some(detection), Some(baseline)) = (detection.as_ref(), baseline.as_deref()) {
+        if detect(category, &payload, baseline)
+            .as_ref()
+            .is_some_and(|baseline_detection| baseline_detection.evidence == detection.evidence)
+        {
+            return Ok(None);
+        }
+    }
     if response.body_truncated {
         if let Some(detection) = &mut detection {
             detection.evidence.push_str(&format!(
@@ -474,6 +758,45 @@ mod tests {
         let error = worker.execute(&mut job).await.unwrap_err();
         assert!(matches!(error, WorkerError::Request(ref error) if error.is_timeout()));
         assert_eq!(job.status, JobStatus::Failed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn baseline_filters_detector_indications_already_in_the_control_response() {
+        let target = Router::new().route(
+            "/echo",
+            get(|| async { "You have an error in your SQL syntax" }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+        let target_url = format!("http://{address}/echo");
+        let worker = Arc::new(Worker::new(Duration::from_secs(2)).unwrap());
+        let baseline = worker.execute_baseline(&target_url, "q").await.unwrap();
+
+        let with_baseline = execute_one(
+            worker.clone(),
+            target_url.clone(),
+            "q".to_owned(),
+            "' OR 1=1--".to_owned(),
+            PayloadCategory::Sqli,
+            Some(Arc::new(baseline.body)),
+        )
+        .await
+        .unwrap();
+        let without_baseline = execute_one(
+            worker,
+            target_url,
+            "q".to_owned(),
+            "' OR 1=1--".to_owned(),
+            PayloadCategory::Sqli,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(with_baseline.is_none());
+        assert!(without_baseline.is_some());
         server.abort();
     }
 

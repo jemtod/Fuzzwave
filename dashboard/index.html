@@ -30,7 +30,7 @@
                 <div class="openapi-fields">
                   <label for="openapi-file">File OpenAPI 3.x (JSON)</label>
                   <input id="openapi-file" type="file" accept=".json,application/json" aria-describedby="openapi-help" />
-                  <p class="help" id="openapi-help">File diproses di browser. Impor hanya membaca operasi GET dan nama parameter query.</p>
+                  <p class="help" id="openapi-help">File diproses di browser. Impor membaca operasi GET dan nama parameter query.</p>
                   <label for="openapi-operation">Operasi GET dengan parameter query</label>
                   <select id="openapi-operation" disabled><option value="">Pilih file OpenAPI terlebih dahulu</option></select>
                   <p class="help" id="openapi-status" role="status" aria-live="polite"></p>
@@ -39,6 +39,27 @@
               <label for="parameters">Parameter query</label>
               <textarea id="parameters" name="parameters" rows="2" placeholder="q, search" required aria-describedby="parameters-help"></textarea>
               <p class="help" id="parameters-help">Pisahkan dengan koma atau baris baru. Maksimum 100 parameter.</p>
+              <div class="request-shape">
+                <div>
+                  <label for="request-method">Metode HTTP</label>
+                  <select id="request-method" name="request-method">
+                    <option value="get">GET</option><option value="post">POST</option>
+                    <option value="put">PUT</option><option value="patch">PATCH</option><option value="delete">DELETE</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="injection-location">Lokasi payload</label>
+                  <select id="injection-location" name="injection-location">
+                    <option value="query">Parameter query</option><option value="json_body">JSON body</option>
+                  </select>
+                </div>
+              </div>
+              <p class="help">Parameter yang diuji mengganti nilai bernama sama pada query atau objek JSON.</p>
+              <div id="json-body-field" hidden>
+                <label for="json-body">Body JSON awal (opsional)</label>
+                <textarea id="json-body" name="json-body" rows="5" spellcheck="false" autocomplete="off" aria-describedby="json-body-help">{}</textarea>
+                <p class="help" id="json-body-help">Harus berupa objek JSON. Nilai parameter yang diuji akan menggantikan nilai dengan nama sama.</p>
+              </div>
               <label for="request-headers">Header request (opsional)</label>
               <textarea id="request-headers" name="request-headers" rows="3" placeholder="Authorization: Bearer token&#10;Cookie: session=value" autocomplete="off" spellcheck="false" aria-describedby="request-headers-help"></textarea>
               <p class="help" id="request-headers-help">Satu header per baris. Dikirim hanya ke target, tidak ditampilkan pada job, dan dihapus dari engine setelah job selesai.</p>
@@ -49,32 +70,43 @@
                 <label><input type="checkbox" name="category" value="ssti" /><span>SSTI<small>Pesan error template</small></span></label>
                 <label><input type="checkbox" name="category" value="path_traversal" /><span>Path traversal<small>Marker isi file sistem</small></span></label>
               </fieldset>
-              <div class="request-settings"><div><label for="concurrency">Concurrency</label><input id="concurrency" name="concurrency" type="number" min="1" max="50" value="5" required /></div><p>Maks. 50 worker<br />Timeout 5 detik<br />Jeda 100 ms / job</p></div>
+              <div class="request-settings"><div><label for="concurrency">Concurrency</label><input id="concurrency" name="concurrency" type="number" min="1" max="50" value="5" required /></div><p id="limits-help">Batas engine sedang dimuat…</p></div>
+              <label class="baseline-option"><input id="baseline-enabled" type="checkbox" checked /><span>Kirim request baseline tanpa payload untuk membandingkan respons.</span></label>
               <p class="budget" id="budget" aria-live="polite">0 / 500 request</p>
               <label class="authorization"><input id="authorization" name="authorization" type="checkbox" required /><span>Saya memiliki izin untuk menguji target ini.</span></label>
               <button class="primary" type="submit" id="start-job">Jalankan job</button>
               <p class="form-message" id="form-error" role="alert" hidden></p>
             </fieldset>
           </form>
-          <p class="help scope-note">Satu GET per kombinasi parameter dan payload. Redirect tidak diikuti.</p>
+          <p class="help scope-note">Satu request per kombinasi parameter dan payload. Redirect tidak diikuti.</p>
         </section>
         <section class="results" aria-labelledby="results-heading">
           <div class="section-heading"><h2 id="results-heading">Hasil pengujian</h2><span id="live-status" role="status">Belum ada job</span></div>
+          <section class="history" aria-labelledby="history-heading">
+            <div class="history-heading"><h3 id="history-heading">Riwayat job</h3><button id="refresh-history" type="button">Muat ulang</button></div>
+            <p id="history-status" class="help" role="status">Memuat riwayat…</p>
+            <ul id="job-history" class="job-history"></ul>
+          </section>
           <form id="resume-form" class="resume-form"><div><label for="job-id">Buka job dengan ID</label><input id="job-id" placeholder="UUID dari engine yang sedang berjalan" required /></div><button type="submit">Buka job</button></form>
           <p id="resume-error" class="form-message" role="alert" hidden></p>
           <p id="monitor-error" class="form-message" role="alert" hidden></p>
           <div id="empty-job" class="empty-state"><span class="empty-index" aria-hidden="true">[ / ]</span><h3>Respons pertama dimulai di sini.</h3><p>Konfigurasikan target dan jalankan job. Progress serta indikasi temuan akan muncul selama pengujian.</p></div>
           <div id="active-job" hidden>
-            <div class="job-header"><div><h3 id="job-target"></h3><p class="mono" id="active-id"></p></div><span class="job-status" id="job-status"></span></div>
+            <div class="job-header"><div><h3 id="job-target"></h3><p class="mono" id="active-id"></p><p class="help job-method" id="job-method"></p></div><span class="job-status" id="job-status"></span></div>
+            <div class="job-actions"><button id="cancel-job" type="button" class="danger-action">Batalkan job</button><button id="export-job" type="button">Ekspor JSON</button></div>
+            <p id="job-action-message" class="form-message" role="status" hidden></p>
             <div class="progress-label"><label for="job-progress">Request selesai diproses</label><strong id="progress-text">0 / 0</strong></div>
             <progress id="job-progress" max="1" value="0">0%</progress>
             <p class="help" id="job-summary" aria-live="polite"></p>
+            <section id="request-failures" class="request-failures" aria-labelledby="failures-heading" hidden>
+              <h4 id="failures-heading">Request gagal</h4><ul id="failure-list"></ul>
+            </section>
             <div class="findings-heading"><h3>Indikasi temuan <span id="finding-count">0</span></h3><div class="severity-filter"><label for="severity">Severity</label><select id="severity"><option value="all">Semua</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Info</option></select></div></div>
             <p class="help">Indikasi otomatis perlu diverifikasi manual; refleksi payload belum membuktikan XSS.</p>
             <p id="empty-findings" class="empty-findings">Belum ada indikasi temuan. Menunggu respons worker.</p>
             <div id="findings"></div>
           </div>
-          <p class="results-note">Data job berada di memori engine. Hasil hilang saat engine dihentikan.</p>
+          <p class="results-note">Riwayat job disimpan oleh engine. Header autentikasi tidak disertakan dalam ekspor.</p>
         </section>
       </div>
     </main>
